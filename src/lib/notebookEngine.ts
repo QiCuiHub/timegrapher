@@ -1,35 +1,19 @@
-import {
-  stdlib,
-  computeFFT,
-  highpassFilter250Hz,
-  DEFAULT_HIGHPASS_CUTOFF_HZ,
-  SignalDataPoint,
-  SpectrumBin,
-  SignalSummary,
-} from './stdlibRuntime';
+import { computeFFT, computeSignalSummary, highpassFilter250Hz, DEFAULT_HIGHPASS_CUTOFF_HZ, SignalSummary } from './stdlibRuntime';
+import { synthesizeWatchTimegrapherPcm } from './syntheticWatchPcm';
 import type { StampedBufferClock } from './dsp_pipeline/types';
 
 export interface ActiveSignalBuffer {
   id: string;
   label: string;
-  source: 'recordrtc-mic' | 'mic-spectrogram-snapshot' | 'mic-standby';
-  sampleRate: number;
-  durationSec: number;
   rawSamples: Float64Array;
   rawSampleRate: number;
   rawDurationSec: number;
-  recordedAt: string;
-  samples: Float64Array;
-  points: SignalDataPoint[];
-  spectrum: SpectrumBin[];
   stats: SignalSummary;
   dominantFreqHz: number;
   dominantPowerDb: number;
   deviceLabel?: string;
   stampedClock?: StampedBufferClock;
   blobUrl?: string;
-  mimeType?: string;
-  byteLength?: number;
 }
 
 export const WAV_EXPORT_SAMPLE_RATE = 48000;
@@ -112,12 +96,9 @@ export function createSignalBufferFromPCM(
   sampleRate: number,
   options: {
     label: string;
-    source: ActiveSignalBuffer['source'];
     deviceLabel?: string;
     stampedClock?: StampedBufferClock;
     blobUrl?: string;
-    mimeType?: string;
-    byteLength?: number;
   },
 ): ActiveSignalBuffer {
   const rawSampleRate = Math.max(1000, Math.round(sampleRate));
@@ -130,64 +111,24 @@ export function createSignalBufferFromPCM(
   const rawSamples = highpassFilter250Hz(unfilteredRaw, rawSampleRate);
   const rawDurationSec = Number((rawLen / rawSampleRate).toFixed(3));
 
-  const maxPoints = Math.min(rawLen, 1024);
-  const stride = Math.max(1, Math.floor(rawLen / maxPoints));
-  const downsampled = new Float64Array(maxPoints);
-  for (let i = 0; i < maxPoints; i++) {
-    const bucketStart = Math.min(i * stride, rawLen - 1);
-    const bucketEnd = Math.min(rawLen, bucketStart + stride);
-    let peakVal = rawSamples[bucketStart];
-    let peakAbs = Math.abs(peakVal);
-    for (let k = bucketStart + 1; k < bucketEnd; k++) {
-      const v = rawSamples[k];
-      const a = Math.abs(v);
-      if (a > peakAbs) {
-        peakAbs = a;
-        peakVal = v;
-      }
-    }
-    downsampled[i] = peakVal;
-  }
-  const effectiveSampleRate = Math.max(256, Math.round(rawSampleRate / stride));
-  const durationSec = Number((maxPoints / effectiveSampleRate).toFixed(3));
-  const filtered = stdlib.dsp.lowpass(downsampled, effectiveSampleRate * 0.18, effectiveSampleRate);
-  const points: SignalDataPoint[] = [];
-
-  for (let i = 0; i < maxPoints; i++) {
-    const t = i / effectiveSampleRate;
-    points.push({
-      index: i,
-      t: Number(t.toFixed(5)),
-      clean: Number(filtered[i].toFixed(5)),
-      noisy: Number(downsampled[i].toFixed(5)),
-      filtered: Number(filtered[i].toFixed(5)),
-      envelope: Number(Math.abs(downsampled[i]).toFixed(5)),
-    });
-  }
-
   const fft = computeFFT(rawSamples.subarray(0, Math.min(rawLen, 2048)), rawSampleRate, true);
   let dominantFreqHz = 0;
   let dominantPowerDb = -120;
   let maxMag = -1;
   for (const bin of fft.bins) {
-    if (bin.freq < DEFAULT_HIGHPASS_CUTOFF_HZ) {
-      bin.magnitude = 0;
-      bin.powerDb = -120;
-    } else if (bin.magnitude > 1e-9 && bin.magnitude > maxMag) {
+    if (bin.freq >= DEFAULT_HIGHPASS_CUTOFF_HZ && bin.magnitude > 1e-9 && bin.magnitude > maxMag) {
       maxMag = bin.magnitude;
       dominantFreqHz = bin.freq;
       dominantPowerDb = bin.powerDb;
     }
   }
-  const stats = stdlib.stats.summary(rawSamples);
+  const stats = computeSignalSummary(rawSamples);
 
   let blobUrl = options.blobUrl;
-  let byteLength = options.byteLength;
   if (!blobUrl && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function' && typeof Blob !== 'undefined') {
     try {
       const wavSamples48k = resamplePcmLinear(rawSamples, rawSampleRate, WAV_EXPORT_SAMPLE_RATE);
       const wavAb = encodePcmToWavArrayBuffer(wavSamples48k, WAV_EXPORT_SAMPLE_RATE);
-      byteLength = wavAb.byteLength;
       const wavBlob = new Blob([wavAb], { type: 'audio/wav' });
       blobUrl = URL.createObjectURL(wavBlob);
     } catch {
@@ -198,24 +139,15 @@ export function createSignalBufferFromPCM(
   return {
     id: `mic-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
     label: options.label,
-    source: options.source,
-    sampleRate: effectiveSampleRate,
-    durationSec,
     rawSamples,
     rawSampleRate,
     rawDurationSec,
-    recordedAt: new Date().toLocaleTimeString(),
-    samples: downsampled,
-    points,
-    spectrum: fft.bins,
     stats,
     dominantFreqHz: Number(dominantFreqHz.toFixed(1)),
     dominantPowerDb: Number(dominantPowerDb.toFixed(2)),
     deviceLabel: options.deviceLabel,
     stampedClock: options.stampedClock,
     blobUrl,
-    mimeType: options.mimeType ?? 'audio/wav',
-    byteLength,
   };
 }
 
@@ -226,7 +158,6 @@ export function createInitialMicrophoneBuffer(sampleRate = WAV_EXPORT_SAMPLE_RAT
   const quietSamples = new Float64Array(length);
   return createSignalBufferFromPCM(quietSamples, sampleRate, {
     label: 'Microphone Buffer (Standby — Connect Mic to Capture)',
-    source: 'mic-standby',
   });
 }
 
@@ -278,7 +209,6 @@ export function createSampleCapturedMicBuffer(sampleRate = WAV_EXPORT_SAMPLE_RAT
 
   return createSignalBufferFromPCM(pcm, sampleRate, {
     label: 'RecordRTC Mic Capture — Acoustic Harmonic Clip (1.25s)',
-    source: 'recordrtc-mic',
   });
 }
 
@@ -297,7 +227,7 @@ export function createWatchCalibrationMicBuffer(
   const bph = options.bph && options.bph > 0 ? options.bph : 21600;
   const driftSecPerDay = options.driftSecPerDay ?? 8.5;
   const beatErrorMs = options.beatErrorMs ?? 0.4;
-  const pcm = stdlib.dsp.synthesizeWatchTimegrapherPcm({
+  const pcm = synthesizeWatchTimegrapherPcm({
     sampleRate,
     durationSec: 10.0,
     bph,
@@ -310,7 +240,6 @@ export function createWatchCalibrationMicBuffer(
   const sign = driftSecPerDay >= 0 ? '+' : '';
   return createSignalBufferFromPCM(pcm, sampleRate, {
     label: `Watch Escapement Calibration — ${bph.toLocaleString()} BPH (${sign}${driftSecPerDay.toFixed(1)} s/d · ${beatErrorMs.toFixed(2)} ms BE)`,
-    source: 'recordrtc-mic',
   });
 }
 

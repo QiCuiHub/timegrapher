@@ -1224,6 +1224,54 @@ test('Persistent single-parity loss drops lock instead of staying zombie-locked 
   assert.ok(Math.abs(resShift.stage5.driftSecPerDay - 10.0) < 1.5, `Got drift ${resShift.stage5.driftSecPerDay}`);
 });
 
+test('Watch + strong 60 Hz comb drops lock cleanly to searching when watch is removed while 60 Hz comb keeps running', () => {
+  const sampleRate = 48000;
+  const bph = 21600;
+  const watchDurSec = 8.0;
+  const totalDurSec = 18.0;
+  const totalSamples = Math.floor(sampleRate * totalDurSec);
+  const watchPcm = synthesizeWatchTimegrapherPcm({
+    sampleRate,
+    durationSec: watchDurSec,
+    bph,
+    driftSecPerDay: 11.0,
+    beatErrorMs: 0.4,
+    noiseLevel: 0.004,
+  });
+
+  const pcm = new Float32Array(totalSamples);
+  const p60 = Math.round(sampleRate / 60);
+  const off60 = Math.round(0.0052 * sampleRate);
+  let seed = 0x55aa1234;
+  for (let i = 0; i < totalSamples; i++) {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    const roomNoise = 0.004 * (seed / 0xffffffff - 0.5);
+    const toothIdx = Math.floor((i + p60 - off60) / p60);
+    const ph = (i - off60 + p60 * 100) % p60;
+    const mod = 1.0 + 0.1 * Math.sin(toothIdx * 1.3);
+    const combEnv = ph < 36 ? mod * Math.exp(-ph / 9) : 0;
+    const carrier = Math.sin((2 * Math.PI * 5800 * i) / sampleRate) + 0.65 * Math.sin((2 * Math.PI * 8600 * i) / sampleRate);
+    pcm[i] = (i < watchPcm.length ? watchPcm[i] : roomNoise) + 0.2 * combEnv * carrier;
+  }
+
+  const res = runStreamedPipeline(pcm, { sampleRate, bph });
+  assert.ok(res.snapshot.stage4.lockedBeatCount >= 4, 'Expected initial lock while watch is present');
+  assert.ok(Math.abs(res.stage5.driftSecPerDay - 11.0) < 3.0, `Expected rate near +11 s/d, got ${res.stage5.driftSecPerDay}`);
+  assert.equal(
+    res.snapshot.stage4.pllState.lockState,
+    'searching',
+    '2D unbiased comb + crest-SNR gate must drop lock when watch is removed under ongoing 60 Hz comb',
+  );
+  assert.deepEqual(
+    res.snapshot.stage4.lockTimeline.map((s) => s.state),
+    ['locked', 'searching'],
+  );
+  assert.ok(
+    res.snapshot.stage4.points.every((pt) => pt.arrivalTimeSec < watchDurSec + 2.0),
+    'No zombie-locked beats should be emitted well after watch removal',
+  );
+});
+
 test('Real WAV fixtures (high_snr.wav and low_snr.wav) lock cleanly via 128-sample chunks with identical rate/BE to single-shot replay', () => {
   const thisDir = path.dirname(fileURLToPath(import.meta.url));
   const fixtureDir = path.resolve(thisDir, '../test_signals');

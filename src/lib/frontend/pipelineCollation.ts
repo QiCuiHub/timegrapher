@@ -7,14 +7,8 @@ import {
   DEFAULT_STAGE1_FMIN_HZ,
   DEFAULT_STAGE1_WINDOW_DURATION_MS,
   DEFAULT_STAGE2_COMB_CANCELLATION_ENABLED,
-  DEFAULT_STAGE2_COMB_MARGIN_SIGMA,
-  DEFAULT_STAGE2_COMB_MIN_HARMONIC,
-  DEFAULT_STAGE2_ENERGY_NOISE_SIGMA,
   DEFAULT_STAGE2_FALLBACK_TICK_PERIOD_MS,
   DEFAULT_STAGE2_FOLD_RATE_HZ,
-  DEFAULT_STAGE2_MAX_BEAT_ERROR_MS,
-  DEFAULT_STAGE2_MIN_PEAK_SNR_DB,
-  DEFAULT_STAGE2_MIN_TWO_PEAK_CONCENTRATION,
   DEFAULT_STAGE2_PEAK_CORRIDOR_MS,
   DEFAULT_STAGE4_INIT_RATE_STD_S_PER_DAY,
   DEFAULT_WATCH_BPH,
@@ -38,7 +32,6 @@ import type {
   MicroOnsetFoldSnapshot,
   PipelineStreamEvent,
   ResolvedBufferSampleClock,
-  SoftSpectralWhiteningResult,
   Stage1StreamMeta,
   Stage2FoldEvent,
   Stage4BlockEvent,
@@ -57,8 +50,6 @@ const { State } = kalmanFilterPkg;
 
 interface CollatedBlockRecord {
   blockIdx: number;
-  cStart: number;
-  cEnd: number;
   startTimeSec: number;
   endTimeSec: number;
   state: 'locked' | 'searching';
@@ -68,8 +59,6 @@ interface CollatedBlockRecord {
 interface CollatedMicroPassRecord {
   key: string;
   segmentId: number;
-  passIndex: number;
-  isFinal: boolean;
   snapshot: MicroOnsetFoldSnapshot;
 }
 
@@ -90,7 +79,7 @@ export interface PipelineCollationProjectionOptions {
   windowMode?: 'rolling' | 'last-lock';
   /**
    * When true in 'rolling' mode while locked, anchors the rolling window end to the latest collated
-   * macro beat so short metric windows (e.g. 5s) remain stable between M-beat block arrivals.
+   * macro beat so short metric windows (e.g. 10s) remain stable between M-beat block arrivals.
    */
   anchorToLatestBeat?: boolean;
   /** Active UI settings used for clean standby defaults before the first block arrives */
@@ -199,8 +188,6 @@ export class PipelineCollator {
           const rec: CollatedMicroPassRecord = {
             key,
             segmentId: m.segmentId,
-            passIndex: m.passIndex,
-            isFinal: m.isFinal,
             snapshot: m.snapshot,
           };
           if (existingIdx !== undefined) {
@@ -248,7 +235,13 @@ export class PipelineCollator {
       this.unfoldedBeatCycles.add(cycleIndex);
       if (this.unfoldedBeats.length > MAX_COLLATED_UNFOLDED_BEATS) {
         const dropCount = this.unfoldedBeats.length - MAX_COLLATED_UNFOLDED_BEATS;
-        this.unfoldedBeats.splice(0, dropCount);
+        const dropped = this.unfoldedBeats.splice(0, dropCount);
+        const firstKeptCycle = this.unfoldedBeats[0]?.cycleIndex;
+        for (const b of dropped) {
+          if (b.cycleIndex !== firstKeptCycle) {
+            this.unfoldedBeatCycles.delete(b.cycleIndex);
+          }
+        }
       }
     }
   }
@@ -256,8 +249,6 @@ export class PipelineCollator {
   private ingestStage4Block(block: Stage4BlockEvent): void {
     this.blocks.push({
       blockIdx: block.blockIdx,
-      cStart: block.cStart,
-      cEnd: block.cEnd,
       startTimeSec: block.startTimeSec,
       endTimeSec: block.endTimeSec,
       state: block.state,
@@ -314,13 +305,12 @@ export class PipelineCollator {
     const calibratedDurationSec = rawDurationSec * invSlope;
 
     // --- Stage 1 View ---
-    const stage1: SoftSpectralWhiteningResult = this.stage1Meta
+    const stage1: Stage1StreamMeta = this.stage1Meta
       ? {
           ...this.stage1Meta,
           sampleRate: effectiveFs,
           frameRateHz: effectiveFs / Math.max(1, this.stage1Meta.hopSize),
           durationSec: calibratedDurationSec,
-          frameEnvelope: new Float64Array(0),
         }
       : {
           sampleRate: effectiveFs,
@@ -333,7 +323,6 @@ export class PipelineCollator {
           fMaxHz: fallbackConfig?.fMaxHz ?? DEFAULT_STAGE1_FMAX_HZ,
           whiteningGamma: fallbackConfig?.whiteningGamma ?? DEFAULT_WHITENING_GAMMA,
           windowDurationMs: fallbackConfig?.windowDurationMs ?? DEFAULT_STAGE1_WINDOW_DURATION_MS,
-          frameEnvelope: new Float64Array(0),
           activePassbandBins: Math.max(
             1,
             Math.ceil(((fallbackConfig?.fMaxHz ?? DEFAULT_STAGE1_FMAX_HZ) * 128) / nominalFs) -
@@ -367,28 +356,15 @@ export class PipelineCollator {
           lockedPhaseMs: 0,
           secondaryLockedPhaseMs: 0,
           foldedBeatErrorMs: 0,
-          evenBinFloat: 0,
-          oddBinFloat: 0,
-          parityShiftSec: 0,
           coherentSnrGainDb: roundTo(10 * Math.log10(Math.max(1, bootstrapBeats)), 2),
           foldedPeakSnrDb: 0,
           twoPeakConcentration: 0,
-          minPeakSnrDb: fallbackConfig?.minPeakSnrDb ?? DEFAULT_STAGE2_MIN_PEAK_SNR_DB,
-          minTwoPeakConcentration: fallbackConfig?.minTwoPeakConcentration ?? DEFAULT_STAGE2_MIN_TWO_PEAK_CONCENTRATION,
-          maxBeatErrorMs: fallbackConfig?.maxBeatErrorMs ?? DEFAULT_STAGE2_MAX_BEAT_ERROR_MS,
           peakCorridorMs: fallbackConfig?.peakCorridorMs ?? DEFAULT_STAGE2_PEAK_CORRIDOR_MS,
-          energyNoiseGateSigma: fallbackConfig?.energyNoiseGateSigma ?? DEFAULT_STAGE2_ENERGY_NOISE_SIGMA,
           combCancellationEnabled: fallbackConfig?.combCancellationEnabled ?? DEFAULT_STAGE2_COMB_CANCELLATION_ENABLED,
-          combMinHarmonic: fallbackConfig?.combMinHarmonic ?? DEFAULT_STAGE2_COMB_MIN_HARMONIC,
           combMaxHarmonic: fallbackConfig?.combMaxHarmonic ?? deriveCombMaxHarmonic(cyclePeriodMs),
-          combMarginSigma: fallbackConfig?.combMarginSigma ?? DEFAULT_STAGE2_COMB_MARGIN_SIGMA,
           cancelledCombHarmonics: [],
           combSuppressionDb: 0,
           hasGlobalEpochLock: false,
-          driftBinsPerSec: 0,
-          refCenterTimeSec: 0,
-          radonActive: false,
-          radonWindowSec: 0,
           radonRateSPerDay: 0,
         };
 
@@ -444,14 +420,11 @@ export class PipelineCollator {
 
     if (windowMode === 'last-lock') {
       windowStartSec = latestLockSegmentId !== null ? lastLockStartSec : 0;
-      visibleBeats =
-        latestLockSegmentId !== null ? calibratedBeats.filter((entry) => entry.beat.segmentId === latestLockSegmentId) : [];
+      visibleBeats = latestLockSegmentId !== null ? calibratedBeats.filter((entry) => entry.beat.segmentId === latestLockSegmentId) : [];
     } else {
-      const anchorEndSec =
-        options.anchorToLatestBeat && isCurrentlyLocked && calibratedBeats.length > 0 ? maxBeatCalSec : elapsedSec;
+      const anchorEndSec = options.anchorToLatestBeat && isCurrentlyLocked && calibratedBeats.length > 0 ? maxBeatCalSec : elapsedSec;
       windowStartSec = horizonSec > 0 && anchorEndSec > horizonSec ? anchorEndSec - horizonSec : 0;
-      visibleBeats =
-        windowStartSec > 0 ? calibratedBeats.filter((entry) => entry.arrivalCalSec >= windowStartSec - 1e-6) : calibratedBeats;
+      visibleBeats = windowStartSec > 0 ? calibratedBeats.filter((entry) => entry.arrivalCalSec >= windowStartSec - 1e-6) : calibratedBeats;
     }
     const windowEndSec = Math.max(windowStartSec, elapsedSec);
 
@@ -462,10 +435,7 @@ export class PipelineCollator {
       visibleBeats.map((v) => v.beat.segmentId),
       visibleBeats.map((v) => v.beat.gridIndex),
       visibleBeats.map((v) => v.beat.parity),
-    ).map((pt, i) => ({
-      ...pt,
-      matchedFilterCorr: visibleBeats[i].beat.ncc,
-    }));
+    );
 
     // Build contiguous clipped lock timeline over [windowStartSec, windowEndSec]
     const lockTimeline = this.buildClippedLockTimeline(windowStartSec, windowEndSec, invSlope, points, visibleBeats);
@@ -652,7 +622,6 @@ export class PipelineCollator {
         nominalTimeSec: roundTo(nominalTimeSec, 6),
         phaseDeviationMs: roundTo((nominalTimeSec - arrivalCalSec) * MS_PER_SEC, 4),
         peakAmplitude: roundTo(beat.amplitude, 5),
-        matchedFilterCorr: beat.ncc,
       };
     });
 
@@ -687,8 +656,6 @@ export class PipelineCollator {
         startTimeSec: start,
         endTimeSec: end,
         durationSec: roundTo(Math.max(0, end - start), 3),
-        startBeatIndex: 0,
-        endBeatIndex: 0,
         beatCount: 0,
       };
     };
@@ -741,10 +708,10 @@ export class PipelineCollator {
       if (run.state === 'searching') {
         return makeSearching(startTimeSec, endTimeSec);
       }
-      const segPts: WatchBeatDataPoint[] = [];
+      let segBeatCount = 0;
       for (let i = 0; i < points.length; i++) {
         if (run.blockIndices.has(visibleBeats[i].beat.blockIdx)) {
-          segPts.push(points[i]);
+          segBeatCount++;
         }
       }
       return {
@@ -752,9 +719,7 @@ export class PipelineCollator {
         startTimeSec,
         endTimeSec,
         durationSec: roundTo(Math.max(0, endTimeSec - startTimeSec), 3),
-        startBeatIndex: segPts[0]?.beatIndex ?? 0,
-        endBeatIndex: segPts[segPts.length - 1]?.beatIndex ?? 0,
-        beatCount: segPts.length,
+        beatCount: segBeatCount,
       };
     });
   }

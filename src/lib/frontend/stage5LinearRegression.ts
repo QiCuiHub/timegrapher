@@ -24,7 +24,6 @@ import {
 import type { WatchBeatDataPoint, WatchBeatPointExtractionResult } from '../dsp_pipeline/main';
 import * as frontendConsts from './consts';
 import type {
-  BeatRegressionFitSummary,
   BeatRegressionSegmentFit,
   ParityModelFit,
   ParityPointSample,
@@ -326,8 +325,7 @@ function runConsensusGateOls(
       const s = scoreMsac(points, cand, tau);
       const betterMse = s.mse < acc.score.mse - EPS_DENOM;
       const tiedMse = absPkg(s.mse - acc.score.mse) <= EPS_DENOM && s.inliers > acc.score.inliers;
-      const isBetter =
-        s.loss < acc.score.loss - EPS_DENOM || (absPkg(s.loss - acc.score.loss) <= EPS_DENOM && (betterMse || tiedMse));
+      const isBetter = s.loss < acc.score.loss - EPS_DENOM || (absPkg(s.loss - acc.score.loss) <= EPS_DENOM && (betterMse || tiedMse));
       return isBetter ? { model: cand, score: s } : acc;
     },
     { model: ZERO_MODEL, score: { loss: Infinity, inliers: -1, mse: Infinity } },
@@ -366,15 +364,19 @@ function runConsensusGateOls(
  * Pure regression on raw beat timestamps or collated Stage 4 beat points using a deterministic
  * LMS/MSAC consensus gate followed by exact within-(segment, parity) fixed-effects OLS on the inliers.
  */
-export function runConsensusOlsBeatRegression(
+function runConsensusOlsBeatRegression(
   rawBeats: ReadonlyArray<RawBeatTimestamp>,
   nominalPeriodSec: number,
+  bph: number,
   options: { inlierThresholdMs?: number; maxPairSamples?: number; seed?: number; clockUncertaintyPpm?: number | null } = {},
-): BeatRegressionFitSummary {
+): WatchTimegrapherRegressionResult {
   const n = rawBeats.length;
   if (n < 2) {
     return {
-      slopeMsPerSec: 0,
+      bph,
+      driftSlopeMsPerSec: 0,
+      driftSecPerDay: 0,
+      driftPpm: 0,
       evenInterceptMs: 0,
       oddInterceptMs: 0,
       beatErrorMs: 0,
@@ -387,7 +389,6 @@ export function runConsensusOlsBeatRegression(
       beats: [],
       segments: [],
       unfilteredOlsDriftSecPerDay: 0,
-      gatedOlsDriftSecPerDay: 0,
     };
   }
 
@@ -433,7 +434,7 @@ export function runConsensusOlsBeatRegression(
     return { p, fitted, residual, isInlier: inlierMask[i] };
   });
 
-  const beats: WatchBeatRegressionPoint[] = evaluated.map(({ p, fitted, residual, isInlier }) => ({
+  const beats: WatchBeatRegressionPoint[] = evaluated.map(({ p, fitted, isInlier }) => ({
     beatIndex: p.beatIndex,
     parity: p.parity,
     segmentId: p.segmentId,
@@ -441,7 +442,6 @@ export function runConsensusOlsBeatRegression(
     nominalTimeSec: p.nominalTimeSec,
     phaseDeviationMs: roundTo(p.phaseDeviationMs, 4),
     fittedDeviationMs: roundTo(fitted, 4),
-    residualMs: roundTo(residual, 4),
     peakAmplitude: p.peakAmplitude,
     isInlier,
   }));
@@ -494,8 +494,13 @@ export function runConsensusOlsBeatRegression(
       };
     });
 
+  // 1 ms/s = +86.4 s/day = +1000 ppm
+  const driftSlopeMsPerSec = roundTo(finalModel.slopeMsPerSec, 6);
   return {
-    slopeMsPerSec: roundTo(finalModel.slopeMsPerSec, 6),
+    bph,
+    driftSlopeMsPerSec,
+    driftSecPerDay: roundTo(driftSlopeMsPerSec * MS_PER_SEC_TO_SEC_PER_DAY, 2),
+    driftPpm: roundTo(driftSlopeMsPerSec * MS_PER_SEC, 2),
     evenInterceptMs: roundTo(finalModel.evenInterceptMs, 4),
     oddInterceptMs: roundTo(finalModel.oddInterceptMs, 4),
     beatErrorMs: roundTo(finalModel.beatErrorMs, 3),
@@ -508,7 +513,6 @@ export function runConsensusOlsBeatRegression(
     beats,
     segments,
     unfilteredOlsDriftSecPerDay: roundTo(unfilteredOls.slopeMsPerSec * MS_PER_SEC_TO_SEC_PER_DAY, 2),
-    gatedOlsDriftSecPerDay: roundTo(finalModel.slopeMsPerSec * MS_PER_SEC_TO_SEC_PER_DAY, 2),
   };
 }
 
@@ -519,24 +523,6 @@ export function regressWatchBeatPoints(
 ): WatchTimegrapherRegressionResult {
   const extractionObj = Array.isArray(extractionOrPoints) ? null : (extractionOrPoints as WatchBeatPointExtractionResult);
   const bph = sanitizeWatchBph(options.bph ?? extractionObj?.bph) || DEFAULT_WATCH_BPH;
-
   const rawPoints = extractionObj ? extractionObj.points : (extractionOrPoints as ReadonlyArray<WatchBeatDataPoint | RawBeatTimestamp>);
-  const fit = runConsensusOlsBeatRegression(rawPoints, extractionObj?.nominalBeatIntervalSec ?? SECONDS_PER_HOUR / bph, options);
-
-  // 1 ms/s = +86.4 s/day = +1000 ppm
-  return {
-    ...fit,
-    bph,
-    driftSlopeMsPerSec: fit.slopeMsPerSec,
-    driftSecPerDay: roundTo(fit.slopeMsPerSec * MS_PER_SEC_TO_SEC_PER_DAY, 2),
-    driftPpm: roundTo(fit.slopeMsPerSec * MS_PER_SEC, 2),
-  };
-}
-
-/** Frontend Stage 5 coordinator alias. */
-export function runStage5Regression(
-  extractionOrPoints: WatchBeatPointExtractionResult | ReadonlyArray<WatchBeatDataPoint | RawBeatTimestamp>,
-  options: WatchTimegrapherRegressionOptions = {},
-): WatchTimegrapherRegressionResult {
-  return regressWatchBeatPoints(extractionOrPoints, options);
+  return runConsensusOlsBeatRegression(rawPoints, extractionObj?.nominalBeatIntervalSec ?? SECONDS_PER_HOUR / bph, bph, options);
 }

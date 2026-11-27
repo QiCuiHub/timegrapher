@@ -56,6 +56,14 @@ export class StreamingSpectralWhitener {
   private envLen = 0;
   private baseFrameIndex = 0;
 
+  // Bounded sliding 2,000 Hz 2D passband ring (unified with fMinHz..fMaxHz) for locked 2D Wiener folding
+  private readonly retentionFrames2D: number;
+  private readonly compactStepFrames2D: number;
+  private ring2D: Float32Array;
+  private ring2DLen = 0;
+  private baseFrameIndex2D = 0;
+  private frameSnrScratch: Float32Array;
+
   // Causal rolling 2.5 s Rayleigh median noise tracker
   private readonly noiseRingCapacity: number;
   private readonly noiseUpdateIntervalFrames: number;
@@ -114,6 +122,8 @@ export class StreamingSpectralWhitener {
     this.retentionFrames = Math.max(1024, Math.round(consts.STREAM_ENVELOPE_RETENTION_SEC * this.frameRateHz));
     this.compactStepFrames = Math.max(256, Math.round(consts.STREAM_ENVELOPE_COMPACT_STEP_SEC * this.frameRateHz));
     this.envBuf = new Float64Array(this.retentionFrames + this.compactStepFrames);
+    this.retentionFrames2D = Math.max(512, Math.round(consts.STREAM_2D_RING_RETENTION_SEC * this.frameRateHz));
+    this.compactStepFrames2D = Math.max(256, Math.round(consts.STREAM_2D_RING_COMPACT_STEP_SEC * this.frameRateHz));
 
     this.noiseRingCapacity = Math.max(
       64,
@@ -145,6 +155,8 @@ export class StreamingSpectralWhitener {
     this.curInvSigmas = new Float64Array(this.activePassbandBins);
     this.wRe = new Float64Array(this.activePassbandBins);
     this.wIm = new Float64Array(this.activePassbandBins);
+    this.ring2D = new Float32Array((this.retentionFrames2D + this.compactStepFrames2D) * this.activePassbandBins);
+    this.frameSnrScratch = new Float32Array(this.activePassbandBins);
 
     this.allocateWarmupBuffers(this.warmupTargetFrames);
   }
@@ -217,6 +229,14 @@ export class StreamingSpectralWhitener {
       windowDurationMs: this.windowDurationMs,
       baseFrameIndex: this.baseFrameIndex,
       totalFrames: this.totalFrames,
+      passband2D: {
+        data: this.ring2D.subarray(0, this.ring2DLen * this.activePassbandBins),
+        numFrames: this.ring2DLen,
+        numBins: this.activePassbandBins,
+        minBin: this.minBin,
+        baseFrameIndex: this.baseFrameIndex2D,
+        totalFrames: this.totalFrames,
+      },
     };
   }
 
@@ -232,10 +252,7 @@ export class StreamingSpectralWhitener {
     });
     const binsChanged = resolved.minBin !== this.minBin || resolved.maxBin !== this.maxBin;
     const anyChanged =
-      binsChanged ||
-      resolved.fMinHz !== this.fMinHz ||
-      resolved.fMaxHz !== this.fMaxHz ||
-      resolved.whiteningGamma !== this.whiteningGamma;
+      binsChanged || resolved.fMinHz !== this.fMinHz || resolved.fMaxHz !== this.fMaxHz || resolved.whiteningGamma !== this.whiteningGamma;
 
     if (!anyChanged) return false;
 
@@ -262,6 +279,10 @@ export class StreamingSpectralWhitener {
       this.curInvSigmas = new Float64Array(this.activePassbandBins);
       this.wRe = new Float64Array(this.activePassbandBins);
       this.wIm = new Float64Array(this.activePassbandBins);
+      this.ring2D = new Float32Array((this.retentionFrames2D + this.compactStepFrames2D) * this.activePassbandBins);
+      this.frameSnrScratch = new Float32Array(this.activePassbandBins);
+      this.ring2DLen = 0;
+      this.baseFrameIndex2D = this.totalFrames;
 
       // Brief 0.5 s re-warmup for the newly selected passband bins
       const reWarmupFrames = Math.min(this.warmupTargetFrames, Math.max(64, Math.round(0.5 * this.frameRateHz)));
@@ -277,6 +298,8 @@ export class StreamingSpectralWhitener {
     this.totalSamplesIngested = 0;
     this.envLen = 0;
     this.baseFrameIndex = 0;
+    this.ring2DLen = 0;
+    this.baseFrameIndex2D = 0;
     this.noiseRingHead = 0;
     this.noiseRingCount = 0;
     this.rawFramesSinceNoiseReset = 0;
@@ -356,10 +379,9 @@ export class StreamingSpectralWhitener {
     const minBin = this.minBin;
     const spec = this.specOut;
 
-    const shouldRecordNoise =
-      !this.isWarmedUp
-        ? this.warmupCount < this.noiseRingCapacity || this.rawFramesSinceNoiseReset % consts.STREAM_NOISE_SUBSAMPLE_STRIDE === 0
-        : this.rawFramesSinceNoiseReset % consts.STREAM_NOISE_SUBSAMPLE_STRIDE === 0;
+    const shouldRecordNoise = !this.isWarmedUp
+      ? this.warmupCount < this.noiseRingCapacity || this.rawFramesSinceNoiseReset % consts.STREAM_NOISE_SUBSAMPLE_STRIDE === 0
+      : this.rawFramesSinceNoiseReset % consts.STREAM_NOISE_SUBSAMPLE_STRIDE === 0;
     this.rawFramesSinceNoiseReset++;
 
     if (shouldRecordNoise) {
@@ -473,9 +495,7 @@ export class StreamingSpectralWhitener {
     const minLiveSigma = Math.max(consts.EPS_NOISE_FLOOR, refSigma * consts.STAGE1_MIN_SIGMA_RATIO);
     const hasLiveBin = refSigma <= 1e-6 || rawSigmas.some((raw) => raw >= deadThresh);
 
-    return Float64Array.from(rawSigmas, (raw) =>
-      hasLiveBin && refSigma > 1e-6 && raw < deadThresh ? 0 : 1 / Math.max(minLiveSigma, raw),
-    );
+    return Float64Array.from(rawSigmas, (raw) => (hasLiveBin && refSigma > 1e-6 && raw < deadThresh ? 0 : 1 / Math.max(minLiveSigma, raw)));
   }
 
   private refreshInterpolatedInvSigmas(frameIdx: number): void {
@@ -498,6 +518,7 @@ export class StreamingSpectralWhitener {
     const gammaSq = this.gammaSq;
     const wRe = this.wRe;
     const wIm = this.wIm;
+    const snrScratch = this.frameSnrScratch;
 
     let sumWhitenedSnr = 0;
     for (let b = 0; b < nBins; b++) {
@@ -509,7 +530,9 @@ export class StreamingSpectralWhitener {
       const invDenom = 1 / Math.sqrt(uSq + gammaSq);
       wRe[b] = uRe * invDenom;
       wIm[b] = uIm * invDenom;
-      sumWhitenedSnr += Math.log1p(uSq * invDenom);
+      const snrBin = Math.log1p(uSq * invDenom);
+      snrScratch[b] = snrBin;
+      sumWhitenedSnr += snrBin;
     }
 
     return this.computeCoherenceWeightedEnvelope(sumWhitenedSnr);
@@ -520,6 +543,7 @@ export class StreamingSpectralWhitener {
     const gammaSq = this.gammaSq;
     const wRe = this.wRe;
     const wIm = this.wIm;
+    const snrScratch = this.frameSnrScratch;
 
     let sumWhitenedSnr = 0;
     for (let b = 0; b < nBins; b++) {
@@ -530,7 +554,9 @@ export class StreamingSpectralWhitener {
       const invDenom = 1 / Math.sqrt(uSq + gammaSq);
       wRe[b] = uRe * invDenom;
       wIm[b] = uIm * invDenom;
-      sumWhitenedSnr += Math.log1p(uSq * invDenom);
+      const snrBin = Math.log1p(uSq * invDenom);
+      snrScratch[b] = snrBin;
+      sumWhitenedSnr += snrBin;
     }
 
     return this.computeCoherenceWeightedEnvelope(sumWhitenedSnr);
@@ -568,5 +594,18 @@ export class StreamingSpectralWhitener {
       }
     }
     this.envBuf[this.envLen++] = val;
+
+    const nBins = this.activePassbandBins;
+    const cap2D = this.retentionFrames2D + this.compactStepFrames2D;
+    if (this.ring2DLen >= cap2D) {
+      const drop2D = this.ring2DLen - this.retentionFrames2D;
+      if (drop2D > 0) {
+        this.ring2D.copyWithin(0, drop2D * nBins, this.ring2DLen * nBins);
+        this.ring2DLen -= drop2D;
+        this.baseFrameIndex2D += drop2D;
+      }
+    }
+    this.ring2D.set(this.frameSnrScratch, this.ring2DLen * nBins);
+    this.ring2DLen++;
   }
 }

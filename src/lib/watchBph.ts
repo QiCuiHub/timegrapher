@@ -9,8 +9,3 @@ export function bphToTickPeriodMs(bph: number): number {
   const valid = sanitizeWatchBph(bph);
   return valid > 0 ? 3600000 / valid : 0;
 }
-
-export function bphToTickRateHz(bph: number): number {
-  const valid = sanitizeWatchBph(bph);
-  return valid > 0 ? valid / 3600 : 0;
-}

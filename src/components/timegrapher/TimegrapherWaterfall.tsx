@@ -26,8 +26,6 @@ interface TimegrapherWaterfallProps {
 
 interface StampedSweepDot {
   key: string;
-  segmentId: number;
-  beatIndex: number;
   parity: 'even' | 'odd';
   /** Immutable arrival timestamp (sec) fixed at the moment the dot was stamped */
   timeSec: number;
@@ -92,10 +90,11 @@ function wrapPhaseMs(phaseMs: number, halfSpanMs: number): number {
   return ((((phaseMs + halfSpanMs) % span) + span) % span) - halfSpanMs;
 }
 
-function pruneOldDots(dots: StampedSweepDot[], cutoffSec: number): void {
+function pruneOldDots(dots: StampedSweepDot[], cutoffSec: number, seenKeys: Set<string>): void {
   if (dots.length === 0 || dots[0].timeSec >= cutoffSec) return;
   let firstKeep = 0;
   while (firstKeep < dots.length && dots[firstKeep].timeSec < cutoffSec) {
+    seenKeys.delete(dots[firstKeep].key);
     firstKeep++;
   }
   if (firstKeep > 0) {
@@ -111,9 +110,9 @@ function pruneOldDots(dots: StampedSweepDot[], cutoffSec: number): void {
  * - Distinct colors matching the debug waterfall:
  *   - 0x unfolded single-cycle points underneath: Indigo circle (Tick) & Fuchsia diamond (Tock)
  *   - High-quality folded points on top: Teal circle (Tick) & Amber diamond (Tock)
- * - Fixed +/-4.0 ms vertical range with seamless vertical modulo wrap (zero Y-axis jumping).
+ * - Proportional +/-0.5 * W ms vertical range (+/-5 to +/-60 ms) with seamless vertical modulo wrap (zero Y-axis jumping).
  * - Clean beat traces only: NO regression lines, NO inlier bands, NO locked/unlocked timeline.
- * - Window selector (5 / 10 / 30 / 60 / 120s) changes sweep width only — zero bearing on metrics.
+ * - Window selector (10 / 30 / 60 / 120s) changes sweep width only — zero bearing on metrics.
  */
 export const TimegrapherWaterfall: React.FC<TimegrapherWaterfallProps> = ({
   unfoldedBeats,
@@ -202,11 +201,7 @@ export const TimegrapherWaterfall: React.FC<TimegrapherWaterfallProps> = ({
       }
       store.lastDriftPpm = appliedClockDriftPpm;
 
-      const stampBatch = (
-        tier: 'unfolded' | 'folded',
-        incoming: readonly WatchBeatDataPoint[],
-        target: StampedSweepDot[],
-      ) => {
+      const stampBatch = (tier: 'unfolded' | 'folded', incoming: readonly WatchBeatDataPoint[], target: StampedSweepDot[]) => {
         for (let i = 0; i < incoming.length; i++) {
           const b = incoming[i];
           const segId = b.segmentId ?? 0;
@@ -222,8 +217,6 @@ export const TimegrapherWaterfall: React.FC<TimegrapherWaterfallProps> = ({
           store.seenKeys.add(key);
           target.push({
             key,
-            segmentId: segId,
-            beatIndex: b.beatIndex,
             parity: b.parity,
             timeSec: b.arrivalTimeSec,
             phaseMs,
@@ -236,8 +229,8 @@ export const TimegrapherWaterfall: React.FC<TimegrapherWaterfallProps> = ({
       stampBatch('unfolded', unfoldedBeats, store.unfoldedDots);
 
       const cutoffSec = elapsedSec - MAX_DOT_RETENTION_SEC;
-      pruneOldDots(store.unfoldedDots, cutoffSec);
-      pruneOldDots(store.foldedDots, cutoffSec);
+      pruneOldDots(store.unfoldedDots, cutoffSec, store.seenKeys);
+      pruneOldDots(store.foldedDots, cutoffSec, store.seenKeys);
     } else {
       store.lastDriftPpm = appliedClockDriftPpm;
     }
@@ -541,7 +534,9 @@ export const TimegrapherWaterfall: React.FC<TimegrapherWaterfallProps> = ({
                   aria-pressed={active}
                   onClick={() => onChangeVisualWindow(sec)}
                   className={`px-2.5 py-1 text-[11px] font-mono rounded transition-colors cursor-pointer tabular-nums ${
-                    active ? 'bg-teal-500/20 text-teal-300 font-semibold border border-teal-500/40' : 'text-slate-400 hover:text-slate-200 border border-transparent'
+                    active
+                      ? 'bg-teal-500/20 text-teal-300 font-semibold border border-teal-500/40'
+                      : 'text-slate-400 hover:text-slate-200 border border-transparent'
                   }`}
                 >
                   {sec}s

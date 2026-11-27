@@ -57,7 +57,7 @@ export const SignalAcquisitionPanel: React.FC<SignalAcquisitionPanelProps> = ({
   onPlayBuffer,
   onStopPlayback,
 }) => {
-  const isActiveRawPlaying = playbackState.isPlaying && playbackState.bufferId === activeSignal.id;
+  const isActivePlaying = playbackState.isPlaying && playbackState.bufferId === activeSignal.id;
   const isLiveMode = pipelineMode !== 'buffer';
   const isLiveRunning = pipelineMode === 'live-running';
 
@@ -283,15 +283,15 @@ export const SignalAcquisitionPanel: React.FC<SignalAcquisitionPanelProps> = ({
             <div className="flex items-center gap-2">
               <button
                 type="button"
-                onClick={() => (isActiveRawPlaying ? onStopPlayback() : onPlayBuffer(activeSignal))}
-                aria-label={isActiveRawPlaying ? 'Stop Active Buffer Playback' : 'Play Active Buffer Audio'}
+                onClick={() => (isActivePlaying ? onStopPlayback() : onPlayBuffer(activeSignal))}
+                aria-label={isActivePlaying ? 'Stop Active Buffer Playback' : 'Play Active Buffer Audio'}
                 className={`flex-1 inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded border transition-colors cursor-pointer whitespace-nowrap ${
-                  isActiveRawPlaying
+                  isActivePlaying
                     ? 'bg-amber-600 text-white border-amber-600 hover:bg-amber-700'
                     : 'bg-cyan-600 text-white border-cyan-600 hover:bg-cyan-700'
                 }`}
               >
-                {isActiveRawPlaying ? (
+                {isActivePlaying ? (
                   <>
                     <Square className="w-3 h-3 fill-current" />
                     <span>
@@ -385,7 +385,6 @@ export const SignalAcquisitionPanel: React.FC<SignalAcquisitionPanelProps> = ({
             {history.map((buf) => {
               const isSelected = !isLiveMode && buf.id === activeSignal.id;
               const isBufPlaying = playbackState.isPlaying && playbackState.bufferId === buf.id;
-              const isBufRawPlaying = isBufPlaying;
 
               return (
                 <div
@@ -432,20 +431,20 @@ export const SignalAcquisitionPanel: React.FC<SignalAcquisitionPanelProps> = ({
                         onClick={(e) => {
                           e.stopPropagation();
                           onSelectHistoryBuffer(buf);
-                          if (isBufRawPlaying) {
+                          if (isBufPlaying) {
                             onStopPlayback();
                           } else {
                             onPlayBuffer(buf);
                           }
                         }}
-                        aria-label={isBufRawPlaying ? `Stop playback of ${buf.label}` : `Play captured buffer ${buf.label}`}
+                        aria-label={isBufPlaying ? `Stop playback of ${buf.label}` : `Play captured buffer ${buf.label}`}
                         className={`inline-flex items-center gap-1 px-2 py-1 text-[11px] font-mono font-medium rounded border transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
-                          isBufRawPlaying
+                          isBufPlaying
                             ? 'bg-amber-600 text-white border-amber-600 hover:bg-amber-700'
                             : 'bg-white text-slate-800 border-slate-300 hover:bg-slate-100'
                         }`}
                       >
-                        {isBufRawPlaying ? (
+                        {isBufPlaying ? (
                           <>
                             <Square className="w-2.5 h-2.5 fill-current" />
                             <span>Stop</span>

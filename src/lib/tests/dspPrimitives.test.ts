@@ -5,23 +5,29 @@ import kalmanFilterPkg from 'kalman-filter';
 import {
   AGGRESSIVE_COMB_INTERFERENCE_HZ,
   RAYLEIGH_MEDIAN_FACTOR,
+  STREAM_2D_RING_COMPACT_STEP_SEC,
+  STREAM_2D_RING_RETENTION_SEC,
   STREAM_ENVELOPE_COMPACT_STEP_SEC,
   STREAM_ENVELOPE_RETENTION_SEC,
   StreamingSpectralWhitener,
   cancelSubPeriodHarmonicComb,
+  collapse2DWithWeights,
   computeArrayMedian,
+  computeWatchCaseWienerWeights,
   createBeatKalmanFilter,
   createStage2StreamingFolder,
   deriveCombMaxHarmonic,
   evaluateFoldedCircularNcc,
   evaluateTwoPeakConcentration,
+  extractCombMedianForHarmonics,
   extractTemplatesDirectlyFromStage2Fold,
   findConsensusValue1D,
   measureBeatInFoldedProfile,
   pickMicroCrossParityOnsets,
+  subtractUnbiasedCombForHarmonics,
   toZeroMeanUnitTemplate,
 } from '../dsp_pipeline/main';
-import { refineParabolicPeakIndex } from '../dsp_pipeline/sharedMath';
+import { computeMedianAndMadSigma, refineParabolicPeakIndex } from '../dsp_pipeline/sharedMath';
 import { synthesizeWatchTimegrapherPcm } from '../syntheticWatchPcm';
 
 const { State } = kalmanFilterPkg;
@@ -694,6 +700,124 @@ test('cancelSubPeriodHarmonicComb handles dual combs (m=16+20), 60+120 Hz flank-
   assert.equal(deriveCombMaxHarmonic(1000 / 3), 24);
   assert.equal(deriveCombMaxHarmonic(400), 29);
   assert.ok(deriveCombMaxHarmonic(1000 / 3, AGGRESSIVE_COMB_INTERFERENCE_HZ) >= 40);
+});
+
+test('StreamingSpectralWhitener 2D passband ring compacts deterministically, stays chunk-invariant, and resizes cleanly on updateParams', () => {
+  const sampleRate = 24000;
+  const totalSec = 22;
+  const pcm = synthesizeWatchTimegrapherPcm({
+    sampleRate,
+    durationSec: totalSec,
+    bph: 21600,
+    driftSecPerDay: 10.0,
+    beatErrorMs: 0.35,
+  });
+
+  const wSingle = new StreamingSpectralWhitener({ sampleRate });
+  wSingle.push(pcm);
+  wSingle.flush();
+
+  const wChunked = new StreamingSpectralWhitener({ sampleRate });
+  for (let i = 0; i < pcm.length; i += 128) {
+    wChunked.push(pcm.subarray(i, Math.min(pcm.length, i + 128)));
+  }
+  wChunked.flush();
+
+  const pSingle = wSingle.getStage1Input().passband2D!;
+  const pChunked = wChunked.getStage1Input().passband2D!;
+  const maxFrames2D = Math.round((STREAM_2D_RING_RETENTION_SEC + STREAM_2D_RING_COMPACT_STEP_SEC) * wSingle.frameRateHz);
+
+  assert.ok(pSingle.numBins > 4);
+  assert.ok(pSingle.numFrames <= maxFrames2D, `2D ring exceeded cap: ${pSingle.numFrames} > ${maxFrames2D}`);
+  assert.ok(pSingle.baseFrameIndex > 0, 'Expected 2D ring compaction across 22 s');
+  assert.equal(pSingle.totalFrames, pSingle.baseFrameIndex + pSingle.numFrames);
+  assert.equal(pChunked.baseFrameIndex, pSingle.baseFrameIndex);
+  assert.equal(pChunked.numFrames, pSingle.numFrames);
+  assert.deepEqual(pChunked.data, pSingle.data, '2D passband ring must be bit-for-bit identical across 128-sample vs single-shot push');
+
+  // Mid-stream passband update reallocates 2D ring cleanly without resetting totalFrames
+  const prevTotal = wSingle.totalFrames;
+  assert.equal(wSingle.updateParams({ fMinHz: 3000, fMaxHz: 10000 }), true);
+  const pAfterResize = wSingle.getStage1Input().passband2D!;
+  assert.equal(pAfterResize.baseFrameIndex, prevTotal);
+  assert.equal(pAfterResize.numFrames, 0);
+  assert.notEqual(pAfterResize.numBins, pSingle.numBins);
+});
+
+test('Unbiased per-bin comb subtraction preserves zero-mean noise and Tick+Tock while computeWatchCaseWienerWeights isolates resonant bins', () => {
+  const nBins = 667;
+  const cyclePeriodMs = 1000 / 3;
+  const Lm = nBins / 20;
+  const tickBin = 120;
+  const tockBin = 454;
+
+  // 1) Unbiased `-cMed` subtraction removes m=20 comb without clamping quiet floor to 0
+  let seed = 0x13579bdf;
+  const randn = () => {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    const u1 = Math.max(1e-9, seed / 4294967296);
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    return Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * (seed / 4294967296));
+  };
+
+  const noisyBin = new Float64Array(nBins);
+  for (let p = 0; p < nBins; p++) noisyBin[p] = 0.02 * randn();
+  for (let j = 0; j < 20; j++) {
+    const c = Math.round(11 + j * Lm) % nBins;
+    for (let d = -3; d <= 3; d++) noisyBin[(c + d + nBins) % nBins] += 0.4 * Math.exp(-(d * d) / 2.0);
+  }
+  for (let d = -3; d <= 3; d++) {
+    const w = 0.5 * Math.exp(-(d * d) / 1.8);
+    noisyBin[(tickBin + d + nBins) % nBins] += w;
+    noisyBin[(tockBin + d + nBins) % nBins] += w;
+  }
+
+  const cMed = extractCombMedianForHarmonics(noisyBin, [20]);
+  const cleaned = subtractUnbiasedCombForHarmonics(noisyBin, [20]);
+  assert.ok(cMed[11] > 0.3, `Expected comb median near 0.4, got ${cMed[11]}`);
+  assert.ok(cleaned[tickBin] > 0.42 && cleaned[tockBin] > 0.42, 'Tick and Tock must remain intact');
+
+  // Quiet bins must retain symmetric noise (no zero-clamp MAD collapse)
+  const quietVals = Array.from(cleaned).filter((_, p) => Math.abs(p - tickBin) > 30 && Math.abs(p - tockBin) > 30);
+  const { med: qMed, sigma: qSigma } = computeMedianAndMadSigma(Float64Array.from(quietVals));
+  assert.ok(Math.abs(qMed) < 0.015, `Expected near-zero quiet median, got ${qMed}`);
+  assert.ok(qSigma > 0.012 && qSigma < 0.04, `Expected preserved noise sigma ~0.02, got ${qSigma}`);
+
+  // 2) Exact MMSE Wiener weights boost resonant watch bins and suppress noise-only & dead bins
+  const binProfiles: Float64Array[] = [];
+  for (let b = 0; b < 8; b++) {
+    const prof = new Float64Array(nBins);
+    if (b === 7) {
+      // Dead stopband bin
+      binProfiles.push(prof);
+      continue;
+    }
+    const noiseStd = b === 5 ? 0.25 : 0.02; // bin 5 is heavily polluted noise-only
+    for (let p = 0; p < nBins; p++) prof[p] = noiseStd * randn();
+    if (b === 1 || b === 2) {
+      // Strong watch resonances only in bins 1 and 2
+      for (let d = -4; d <= 4; d++) {
+        const w = 0.8 * Math.exp(-(d * d) / 2.0);
+        prof[(tickBin + d + nBins) % nBins] += w;
+        prof[(tockBin + d + nBins) % nBins] += w;
+      }
+    }
+    binProfiles.push(prof);
+  }
+
+  const { wienerWeights, effWeights } = computeWatchCaseWienerWeights(binProfiles, tickBin, tockBin, cyclePeriodMs);
+  assert.ok(
+    wienerWeights[1] > 0.9 && wienerWeights[2] > 0.9,
+    `Expected resonant bins w > 0.9, got ${wienerWeights[1]}, ${wienerWeights[2]}`,
+  );
+  assert.equal(wienerWeights[7], 0, 'Dead bin must receive zero Wiener weight');
+  assert.ok(wienerWeights[5] < 0.15, `Expected polluted noise bin muted, got ${wienerWeights[5]}`);
+  assert.ok(effWeights[1] + effWeights[2] > 0.85, 'Normalized effective weights should concentrate on resonant bins');
+
+  const collapsed = collapse2DWithWeights(binProfiles, effWeights);
+  const { med: cFloor, sigma: cSigma } = computeMedianAndMadSigma(collapsed);
+  const peakSnr = (collapsed[tickBin] - cFloor) / cSigma;
+  assert.ok(peakSnr > 25, `Expected high Wiener-collapsed peak SNR, got ${peakSnr}`);
 });
 
 test('createStage2StreamingFolder produces identical folded profiles before and after sliding baseFrameIndex ring-buffer compaction', () => {

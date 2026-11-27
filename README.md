@@ -1,6 +1,6 @@
 # SignalBook — Acoustic Watch Timegrapher Workbench
 
-A browser-based acoustic mechanical watch timegrapher and Digital Signal Processing (DSP) workbench built with React 19, TypeScript, Vite 8, Tailwind CSS v4, `@stdlib`, `fft.js`, `kalman-filter`, `ml-*`, `RecordRTC`, and `d3`.
+A browser-based acoustic mechanical watch timegrapher and Digital Signal Processing (DSP) workbench built with React 19, TypeScript, Vite 8, Tailwind CSS v4, `@stdlib`, `fft.js`, `kalman-filter`, `RecordRTC`, and `d3`.
 
 SignalBook captures uncompressed 48 kHz 16-bit PCM microphone audio without browser voice-processing distortion and streams it through a **two-module architecture** — a source-blind streaming DSP engine (`src/lib/dsp_pipeline/`, Stages 0, 1, 2, and 4) paired with a frontend collation, regression, and telemetry module (`src/lib/frontend/`, Stage 5) — to measure **Watch Drift Rate** (±s/day, ±ppm), **Beat Error** (ms), **Inlier Jitter RMS**, **95% Confidence Interval**, and **Kalman/PLL Lock Telemetry**.
 
@@ -87,7 +87,7 @@ Raw PCM Chunks (Live AudioWorklet Mic or Recorded Clip via pushPcm + flush)
 - **Files**: [`src/lib/dsp_pipeline/stage0ClockCalibration.ts`](src/lib/dsp_pipeline/stage0ClockCalibration.ts), [`src/components/SampleClockCalibrationPanel.tsx`](src/components/SampleClockCalibrationPanel.tsx)
 - Synchronously polls `AudioContext.getOutputTimestamp()` (`(contextTime, performanceTime)`) every `250 ms` (up to `2,400` samples / `10 min` rolling window) while a live microphone stream is connected.
 - Segments the timestamp stream across tab suspends or audio dropouts exceeding `10 ms` (`segmentContiguousClockPoints`), deduplicates repeated hardware audio-quantum reads, and computes fractional oscillator drift via **within-segment centered fixed-effects OLS** with a physical 1-sample quantization SE floor (`1 / Fs`).
-- Stamps captured buffers with an immutable `StampedBufferClock` (`SampleClockCalibrator.stampCurrentClock`) and resolves effective sample rates via `resolveStage0BufferClock` / `resolveBufferSampleClock` (`auto`, `manual`, or `bypass`). Downstream wall-clock scaling is applied dynamically inside `PipelineCollator`, allowing instant mode switching without re-streaming PCM, while residual clock SE propagates in quadrature into Stage 5's 95% confidence interval.
+- Stamps captured buffers with an immutable `StampedBufferClock` (`SampleClockCalibrator.stampCurrentClock`) and resolves effective sample rates via `resolveBufferSampleClock` (`auto`, `manual`, or `bypass`). Downstream wall-clock scaling is applied dynamically inside `PipelineCollator`, allowing instant mode switching without re-streaming PCM, while residual clock SE propagates in quadrature into Stage 5's 95% confidence interval.
 
 #### Stage 1 — Causal Streaming Short-Window STFT & Soft Spectral Whitening
 - **Files**: [`src/lib/dsp_pipeline/stage1SpectralWhitening.ts`](src/lib/dsp_pipeline/stage1SpectralWhitening.ts), [`src/components/SoftSpectralWhiteningPanel.tsx`](src/components/SoftSpectralWhiteningPanel.tsx)
@@ -114,7 +114,7 @@ Raw PCM Chunks (Live AudioWorklet Mic or Recorded Clip via pushPcm + flush)
 #### Stage 4 — Matched Filter, 3-State Kalman/PLL & Micro Cross-Parity Beat Error
 - **Files**: [`src/lib/dsp_pipeline/stage4BeatExtraction.ts`](src/lib/dsp_pipeline/stage4BeatExtraction.ts), [`src/lib/dsp_pipeline/streamPipeline.ts`](src/lib/dsp_pipeline/streamPipeline.ts), [`src/components/MicroOnsetFoldPanel.tsx`](src/components/MicroOnsetFoldPanel.tsx), [`src/components/WatchTimegrapherRegressionPanel.tsx`](src/components/WatchTimegrapherRegressionPanel.tsx)
 - **Macro Rate & Lock Tracker (`2,000 Hz`, `1×` blocks)**: Tracks the 3-state vector $`[t_{\text{even}},\; T_{\text{beat}},\; b_{\text{parity}}]^\top`$ via `kalman-filter` (`createBeatKalmanFilter`), folding each block in closed loop via Stage 2, correlating against frozen zero-mean unit-$`L_2`$ Even/Odd templates via circular Pearson NCC (`evaluateFoldedCircularNcc`, default `minMatchedFilterNcc = 0.60`), gating innovations inside $`\pm 3.5\sigma`$, rejecting persistent single-parity zombie lock, and re-acquiring via Radon into a fresh `segmentId` after dropouts or phase jumps.
-- **Visual-Only `0×` Unfolded Detections**: Runs lightweight single-cycle circular NCC (`STAGE4_UNFOLDED_MIN_NCC = 0.35`, `±4.5 ms` search radius around Kalman predictions) to emit raw per-tick/tock visual dots without contaminating Stage 5 OLS regression.
+- **Visual-Only `0×` Unfolded Detections**: Runs lightweight single-cycle circular NCC (`STAGE4_UNFOLDED_MIN_NCC = 0.45`, `±3.0 ms` search radius around Kalman predictions) to emit raw per-tick/tock visual dots without contaminating Stage 5 OLS regression.
 - **Micro Cross-Parity Onset Detector (`2,000 Hz`, `3×` super-folds — `pickMicroCrossParityOnsets`)**: Groups up to `3` contiguous locked blocks per `segmentId` (`30` cycles ≈ 10.0 s at 21,600 BPH, skipping noisy `< 50%` trailing partial tails when full passes exist) into Kalman-de-sloped, comb-cancelled super-folds and computes a soft-saturated sub-event presence envelope $`P(i) = e(i) / \sqrt{e(i)^2 + s^2}`$. Parabolic Tick↔Tock cross-correlation recovers unbiased Beat Error even under reversed unlock/impulse/drop energy or faint/missing unlocking clicks, emitting `stage4-micro` shift packets.
 
 ---
@@ -125,7 +125,7 @@ Raw PCM Chunks (Live AudioWorklet Mic or Recorded Clip via pushPcm + flush)
   - Ingests `PipelineStreamEvent[]` packets from `TimegrapherStreamProcessor`, dynamically applies Stage 0 wall-clock scaling ($`t_{\text{cal}} = t_{\text{nom}} / (1 + \text{drift}_{\text{ppm}} \times 10^{-6})`$), and applies per-`(segmentId, parity)` Micro `3×` onset offsets non-destructively (refining Beat Error smoothly while leaving within-segment Drift Rate mathematically invariant).
   - Supports independent `rolling` (`horizonSec`) and `last-lock` projections (with optional beat-anchored short metric windows), automatic Y-axis phase re-centering, partial Stage 2 tail display guards, and bounded long-session caps (`20,000` macro beats, `20,000` unfolded beats, `240` Micro snapshots).
 - **Stage 5 — Consensus-Gated Parity-Coupled OLS Regression ([`src/lib/frontend/stage5LinearRegression.ts`](src/lib/frontend/stage5LinearRegression.ts))**:
-  - Fits a within-`(segmentId, parity)` fixed-effects linear drift model (Frisch-Waugh-Lovell) to Stage 4's extracted beat points (`runStage5Regression` / `regressWatchBeatPoints`):
+  - Fits a within-`(segmentId, parity)` fixed-effects linear drift model (Frisch-Waugh-Lovell) to Stage 4's extracted beat points (`regressWatchBeatPoints`):
 
     ```math
     r_k = (\text{nominalTimeSec}_k - \text{arrivalTimeSec}_k) \times 1000 = \hat{\beta}_1 \cdot \text{arrivalTimeSec}_k + c_{\text{seg},\text{parity}} + \epsilon_k
@@ -160,19 +160,20 @@ Raw PCM Chunks (Live AudioWorklet Mic or Recorded Clip via pushPcm + flush)
     │   ├── SignalAcquisitionPanel.tsx              # Mic connection, live streaming, RecordRTC WAV capture & history
     │   ├── RealtimeSpectrogramPanel.tsx            # Live & buffer Mel-scale 2D STFT spectrogram + spectral profile
     │   ├── SampleClockCalibrationPanel.tsx         # Stage 0: Sample-clock calibration controls & residual trace
-    │   ├── SoftSpectralWhiteningPanel.tsx          # Stage 1: Passband & gamma controls + group-delay coherence plot
+    │   ├── SoftSpectralWhiteningPanel.tsx          # Stage 1: Passband & gamma controls
     │   ├── SubEpochFoldingPanel.tsx                # Stage 2: 2xT0 folding, comb cancellation, C2 picker & Radon UI
     │   ├── MicroOnsetFoldPanel.tsx                 # Stage 4 Micro: 2 kHz 3x super-fold & cross-parity onset visualizer
     │   └── WatchTimegrapherRegressionPanel.tsx     # Stage 4/5: Beat extraction, lock timeline & OLS regression UI
     ├── lib/
     │   ├── dsp_pipeline/
-    │   │   ├── main.ts                             # DSP pipeline public exports & Stage 0 clock resolver helper
+    │   │   ├── main.ts                             # DSP pipeline public exports
     │   │   ├── consts.ts                           # Centralized physical, detection & streaming DSP constants
     │   │   ├── types.ts                            # Stages 0–4 & PipelineStreamEvent interfaces
     │   │   ├── sharedMath.ts                       # Median, MAD, parabolic refinement, Catmull-Rom & consensus math
+    │   │   ├── combFilter.ts                       # Period-aware 2D Wiener comb cancellation filter
     │   │   ├── stage0ClockCalibration.ts           # Stage 0: getOutputTimestamp() polling & fixed-effects OLS drift
-    │   │   ├── stage1SpectralWhitening.ts          # Stage 1: Causal StreamingSpectralWhitener (STFT soft-PHAT)
-    │   │   ├── stage2SubEpochFolding.ts            # Stage 2: Sliding 2xT0 folder, comb cancellation, Radon & templates
+    │   │   ├── stage1SpectralWhitening.ts          # Stage 1: Causal StreamingSpectralWhitener (STFT soft-PHAT + 2D bands)
+    │   │   ├── stage2SubEpochFolding.ts            # Stage 2: Sliding 2xT0 folder (1D & 2D Wiener), Radon & templates
     │   │   ├── stage4BeatExtraction.ts             # Stage 4: Circular NCC, 3-state Kalman/PLL & Micro onset primitives
     │   │   └── streamPipeline.ts                   # Source-blind TimegrapherStreamProcessor & streamClipThroughPipeline
     │   ├── frontend/
@@ -197,7 +198,7 @@ Raw PCM Chunks (Live AudioWorklet Mic or Recorded Clip via pushPcm + flush)
     │   ├── stdlibRuntime.ts                        # @stdlib, fft.js & Butterworth high-pass filter helpers
     │   ├── syntheticWatchPcm.ts                    # Synthetic mechanical watch acoustic PCM generator
     │   └── watchBph.ts                             # Watch BPH presets, sanitization & period/rate conversions
-    └── types/                                      # Module type declarations for fft.js, kalman-filter, ml-* & recordrtc
+    └── types/                                      # Module type declarations for fft.js, kalman-filter & recordrtc
 ```
 
 ---
@@ -219,7 +220,7 @@ npm install
 #   - DSP Debug Workbench:      http://localhost:3000/debug
 npm run dev
 
-# Run all 59 unit & integration tests across 4 modular suites
+# Run all 62 unit & integration tests across 4 modular suites
 npm test
 
 # Type-check with TypeScript

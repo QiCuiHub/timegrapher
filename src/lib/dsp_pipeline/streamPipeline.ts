@@ -1,9 +1,11 @@
 import kalmanFilterPkg from 'kalman-filter';
 import { bphToTickPeriodMs, sanitizeWatchBph } from '../watchBph';
 import * as consts from './consts';
-import { circularBinDistance, clamp, computeArrayMedian, roundTo, wrapMod } from './sharedMath';
+import { circularBinDistance, clamp, computeArrayMedian, computeMedianAndMadSigma, roundTo, wrapMod } from './sharedMath';
 import { StreamingSpectralWhitener } from './stage1SpectralWhitening';
 import {
+  collapse2DWithWeights,
+  computeWatchCaseWienerWeights,
   createStage2StreamingFolder,
   evaluateTwoPeakConcentration,
   extractTemplatesDirectlyFromStage2Fold,
@@ -24,11 +26,9 @@ import type {
   MicroPassShift,
   PipelineStreamEvent,
   PipelineStreamListener,
-  Stage1StreamMeta,
   Stage2FoldEvent,
   Stage2RadonChunkEvaluation,
   Stage4MicroEvent,
-  StationaryCombModel,
   StreamPipelineConfig,
   StreamedMacroBeat,
   StreamedUnfoldedBeat,
@@ -63,7 +63,6 @@ interface SegmentMicroState {
   blocks: SegmentLockedBlock[];
   completedPasses: MicroPassShift[];
   activeTailPass: MicroPassShift | null;
-  totalBlocksInSegment: number;
 }
 
 /**
@@ -114,10 +113,11 @@ export class TimegrapherStreamProcessor {
   private pll!: TimegrapherPllState;
 
   private activeTemplates: ActiveTemplates | null = null;
+  private frozenWienerEffWeights: Float64Array | null = null;
   private hasEpochLock = false;
   private nextCycleCursor = 0;
   private nextUnfoldedCycle = 0;
-  private latestStationaryComb: StationaryCombModel | null = null;
+  private latestCombHarmonics: number[] = [];
   private blockCounter = 0;
   private currentSegmentId = 0;
   private hasEmittedAnyLockedBeat = false;
@@ -228,10 +228,11 @@ export class TimegrapherStreamProcessor {
       stage2ClosedLoopFoldCount: 0,
     };
     this.activeTemplates = null;
+    this.frozenWienerEffWeights = null;
     this.hasEpochLock = false;
     this.nextCycleCursor = 0;
     this.nextUnfoldedCycle = 0;
-    this.latestStationaryComb = null;
+    this.latestCombHarmonics = [];
     this.blockCounter = 0;
     this.currentSegmentId = 0;
     this.hasEmittedAnyLockedBeat = false;
@@ -251,27 +252,8 @@ export class TimegrapherStreamProcessor {
     };
   }
 
-  public getStage1Meta(): Stage1StreamMeta {
-    return this.whitener.getMeta();
-  }
-
   public getPllState(): TimegrapherPllState {
     return { ...this.pll };
-  }
-
-  public getConfigSnapshot() {
-    return {
-      sampleRate: this.sampleRate,
-      bph: this.bph,
-      bootstrapBeats: this.bootstrapBeats,
-      bootstrapCycles: this.bootstrapCycles,
-      blockCycles: this.blockCycles,
-      combCancellationEnabled: this.combCancellationEnabled,
-      combMinHarmonic: this.combMinHarmonic,
-      combMaxHarmonic: this.combMaxHarmonic,
-      combMarginSigma: this.combMarginSigma,
-      ...this.pickerParams,
-    };
   }
 
   /**
@@ -359,6 +341,10 @@ export class TimegrapherStreamProcessor {
     }
 
     if (stage1Changed) {
+      const nextPass2D = this.whitener.getStage1Input().passband2D;
+      if (this.frozenWienerEffWeights && (!nextPass2D || nextPass2D.numBins !== this.frozenWienerEffWeights.length)) {
+        this.frozenWienerEffWeights = null;
+      }
       emitted.push({ type: 'stage1-meta', meta: this.whitener.getMeta() });
     }
 
@@ -570,8 +556,8 @@ export class TimegrapherStreamProcessor {
     const canDetect = this.hasEpochLock && this.pll.lockState === 'locked' && templates !== null && templates.evenTemplate.length > 0;
     if (!canDetect) return;
 
-    const { rawProfile, profMed } = folder.extractUnfoldedCycleProfile(cyc, {
-      stationaryComb: this.latestStationaryComb,
+    const rawProfile = folder.extractUnfoldedCycleProfile(cyc, {
+      combHarmonics: this.latestCombHarmonics,
       numCycleBins: this.numCycleBins,
     });
 
@@ -619,7 +605,7 @@ export class TimegrapherStreamProcessor {
       if (slot.predSec < minBeatTimeSec || slot.predSec > maxBeatTimeSec) continue;
       const meas = measureBeatInFoldedProfile({
         activeProf: rawProfile,
-        profMed,
+        profMed: 0,
         cycleStartSec,
         activeBinStepSec: this.binStepSec,
         predictedArrivalSec: slot.predSec,
@@ -670,7 +656,7 @@ export class TimegrapherStreamProcessor {
     // No candidate found in this chunk: emit searching Stage 2 profile & step forward by 50% overlap
     emitted.push({
       type: 'stage2-fold',
-      fold: this.buildStage2FoldEventFromRadon(boot, false, isFlushing && cEnd - cStart + 1 < Math.ceil(this.bootstrapCycles * 0.5)),
+      fold: this.buildStage2FoldEventFromRadon(boot, isFlushing && cEnd - cStart + 1 < Math.ceil(this.bootstrapCycles * 0.5)),
     });
 
     const stepCycles = Math.max(1, this.bootstrapCycles >> 1);
@@ -695,7 +681,39 @@ export class TimegrapherStreamProcessor {
     }
 
     const bootFoldInput = folder.toBootstrapFoldInput(boot);
-    const rawTemplates = extractTemplatesDirectlyFromStage2Fold(bootFoldInput);
+    const boot1DTemplates = extractTemplatesDirectlyFromStage2Fold(bootFoldInput);
+    const bootBeatPeriodSec = boot1DTemplates.templateBootBeatPeriodSec;
+    const bootCycleMs = consts.STAGE2_BEATS_PER_CYCLE * bootBeatPeriodSec * consts.MS_PER_SEC;
+
+    // Learn & freeze exact MMSE Wiener weights on Block 0 (same centerCycle as Radon boot)
+    // and re-slice frozen 2D-Wiener templates so every locked 1x block sees a strictly constant
+    // linear spectral filter (preventing frequency-weight drift from biasing Stage 5 OLS rate).
+    let rawTemplates = boot1DTemplates;
+    this.frozenWienerEffWeights = null;
+    const bootFold2D = folder.foldCycleWindow2D({
+      startCycle: cStart,
+      endCycle: cEnd,
+      centerCycle: 0.5 * (cStart + cEnd),
+      beatPeriodSec: bootBeatPeriodSec,
+      numCycleBins: this.numCycleBins,
+    });
+    if (bootFold2D.used2D && bootFold2D.binProfiles.length > 0) {
+      const { effWeights } = computeWatchCaseWienerWeights(
+        bootFold2D.binProfiles,
+        boot.chunkEvenBinFloat,
+        boot.chunkOddBinFloat,
+        bootCycleMs,
+      );
+      this.frozenWienerEffWeights = effWeights;
+      const wienerProf = collapse2DWithWeights(bootFold2D.binProfiles, effWeights);
+      const { med: wMed } = computeMedianAndMadSigma(wienerProf);
+      const master2D = Float64Array.from(wienerProf, (v) => Math.max(0, v - wMed));
+      rawTemplates = extractTemplatesDirectlyFromStage2Fold({
+        ...bootFoldInput,
+        masterFoldedProfile: master2D,
+      });
+    }
+
     this.activeTemplates = {
       ...rawTemplates,
       evenTemplate: toZeroMeanUnitTemplate(rawTemplates.evenTemplate),
@@ -710,7 +728,6 @@ export class TimegrapherStreamProcessor {
       blocks: [],
       completedPasses: [],
       activeTailPass: null,
-      totalBlocksInSegment: 0,
     };
 
     if (this.initialCandidateEndCycle < 0) {
@@ -734,13 +751,14 @@ export class TimegrapherStreamProcessor {
     this.pll.segmentLockedBlocks = 0;
 
     this.hasEpochLock = true;
+    this.latestCombHarmonics = [...boot.chunkCancelledHarmonics];
     this.hasFirstLockedStepInSegment = false;
     this.kalmanWatchCycleIdx = cStart;
 
     // Emit the Radon bootstrap Stage 2 event immediately
     emitted.push({
       type: 'stage2-fold',
-      fold: this.buildStage2FoldEventFromRadon(boot, false, false),
+      fold: this.buildStage2FoldEventFromRadon(boot, false),
     });
 
     // Position cursor on the newly acquired chunk so Case B evaluates and emits its first Even/Odd pair
@@ -787,14 +805,42 @@ export class TimegrapherStreamProcessor {
     const blockBinStepSec = (consts.STAGE2_BEATS_PER_CYCLE * blockFoldPeriodSec) / this.numCycleBins;
 
     this.pll.stage2ClosedLoopFoldCount++;
-    const foldRes = folder.foldCycleWindowInternal({
-      startCycle: cStart,
-      endCycle: cEnd,
-      centerCycle: anchorCycle,
-      beatPeriodSec: blockFoldPeriodSec,
-      numCycleBins: this.numCycleBins,
-    });
-    this.latestStationaryComb = foldRes.stationaryComb;
+    let foldRes = folder.foldCycleWindow2D(
+      {
+        startCycle: cStart,
+        endCycle: cEnd,
+        centerCycle: anchorCycle,
+        beatPeriodSec: blockFoldPeriodSec,
+        numCycleBins: this.numCycleBins,
+      },
+      { frozenEffWeights: this.frozenWienerEffWeights },
+    );
+
+    // If Stage 1 passband bin count changed mid-stream (`updateConfig`), seamlessly re-learn
+    // frozen Wiener weights on the first full 2D block under the new passband without dropping lock.
+    if (
+      foldRes.used2D &&
+      foldRes.binProfiles.length > 0 &&
+      (!this.frozenWienerEffWeights || this.frozenWienerEffWeights.length !== foldRes.binProfiles.length)
+    ) {
+      const oddPriorInit = State.matMul({ state: this.kfState, matrix: H_ODD_PROJ });
+      const predEvenBin = wrapMod((this.kfState.mean[0][0] - cycleStartSec) / blockBinStepSec, this.numCycleBins);
+      const predOddBin = wrapMod((oddPriorInit.mean[0][0] - cycleStartSec) / blockBinStepSec, this.numCycleBins);
+      const { effWeights } = computeWatchCaseWienerWeights(
+        foldRes.binProfiles,
+        predEvenBin,
+        predOddBin,
+        consts.STAGE2_BEATS_PER_CYCLE * blockFoldPeriodSec * consts.MS_PER_SEC,
+      );
+      this.frozenWienerEffWeights = effWeights;
+      const profile = collapse2DWithWeights(foldRes.binProfiles, effWeights);
+      const { med: wMed, sigma: wSigma } = computeMedianAndMadSigma(profile);
+      foldRes = { ...foldRes, profile, profMed: wMed, profSigma: wSigma, wienerWeights: effWeights };
+    }
+
+    // Propagate all confirmed harmonics (both pre-fold stationary and post-fold drifting) so 0x
+    // single-cycle extraction cancels them at each cycle's exact instantaneous phase and height.
+    this.latestCombHarmonics = [...foldRes.cancelledHarmonics];
     const foldedProf = foldRes.profile;
     const profMed = foldRes.profMed;
     const rBlock = this.singleBeatMeasVar / kCycles;
@@ -832,7 +878,9 @@ export class TimegrapherStreamProcessor {
         gateSigma: this.gateSigma,
         maxCorridorBins: this.maxCorridorBins,
       });
-      const detected = this.hasEpochLock && inBounds && meas.ncc >= this.minMatchedFilterNcc;
+      const crestSigma = meas.amplitude / Math.max(consts.EPS_NOISE_FLOOR, foldRes.profSigma);
+      const detected =
+        this.hasEpochLock && inBounds && meas.ncc >= this.minMatchedFilterNcc && crestSigma >= consts.STAGE4_LOCKED_MIN_CREST_SIGMA;
       return { ...slot, inBounds, meas, detected, valid: false };
     });
 
@@ -884,7 +932,6 @@ export class TimegrapherStreamProcessor {
           blockIdx: bIdx,
           cStart,
           cEnd,
-          cMid: anchorCycle,
           kalmanPeriodSec: this.pll.kalmanPeriodSec,
           segmentId: this.currentSegmentId,
           gridIndex: consts.STAGE2_BEATS_PER_CYCLE * this.kalmanWatchCycleIdx + slot.gridOffset,
@@ -911,7 +958,6 @@ export class TimegrapherStreamProcessor {
           blockIdx: bIdx,
           cStart,
           cEnd,
-          cMid: anchorCycle,
           startTimeSec: roundTo(blockStartSec, 4),
           endTimeSec: roundTo(blockEndSec, 4),
           state: 'locked',
@@ -939,7 +985,6 @@ export class TimegrapherStreamProcessor {
           kalmanPeriodSec: this.pll.kalmanPeriodSec,
           beats: emittedBeats,
         });
-        this.segmentMicro.totalBlocksInSegment++;
         this.evaluateActiveSegmentMicro(false, minAvailableCycle, folder, emitted);
       }
       return;
@@ -955,7 +1000,6 @@ export class TimegrapherStreamProcessor {
         blockIdx: bIdx,
         cStart,
         cEnd,
-        cMid: anchorCycle,
         startTimeSec: roundTo(blockStartSec, 4),
         endTimeSec: roundTo(blockEndSec, 4),
         state: 'searching',
@@ -973,6 +1017,7 @@ export class TimegrapherStreamProcessor {
       this.pll.segmentLockedBlocks = 0;
       this.pll.lockState = 'searching';
       this.hasEpochLock = false;
+      this.frozenWienerEffWeights = null;
       this.pll.hasGlobalEpochLock = false;
     }
   }
@@ -1015,7 +1060,6 @@ export class TimegrapherStreamProcessor {
     const winCycleMs = winCycleSec * consts.MS_PER_SEC;
     const winBinStepSec = winCycleSec / this.numCycleBins;
     const winBinMs = winCycleMs / this.numCycleBins;
-    const winFoldRateHz = roundTo(this.numCycleBins / winCycleSec, 1);
 
     const projectToWindowBin = (beat: StreamedMacroBeat): number =>
       wrapMod(beat.nominalArrivalSec - wCenter * this.cyclePeriodSec, winCycleSec) / winBinStepSec;
@@ -1051,7 +1095,6 @@ export class TimegrapherStreamProcessor {
       startCycle: wStart,
       endCycle: wEnd,
       cycleCount: winCycleCount,
-      foldRateHz: winFoldRateHz,
       cyclePeriodMs: roundTo(winCycleMs, 3),
       beatPeriodMs: roundTo(winBeatPeriodSec * consts.MS_PER_SEC, 4),
       profile: Float64Array.from(superFold.profile, (v) => Math.max(0, v - onset.bgMed)),
@@ -1121,7 +1164,6 @@ export class TimegrapherStreamProcessor {
   private emitSearchingBlock(cStart: number, cEnd: number, endTimeSec: number, emitted: PipelineStreamEvent[]): void {
     if (cEnd < cStart) return;
     const bIdx = this.blockCounter++;
-    const cMid = 0.5 * (cStart + cEnd);
     this.lastTimelineEndCycle = Math.max(this.lastTimelineEndCycle, cEnd);
     emitted.push({
       type: 'stage4-block',
@@ -1129,7 +1171,6 @@ export class TimegrapherStreamProcessor {
         blockIdx: bIdx,
         cStart,
         cEnd,
-        cMid,
         startTimeSec: roundTo(cStart * this.cyclePeriodSec, 4),
         endTimeSec: roundTo(Math.max(cStart * this.cyclePeriodSec, endTimeSec), 4),
         state: 'searching',
@@ -1150,11 +1191,7 @@ export class TimegrapherStreamProcessor {
     this.emitSearchingBlock(startCycle, endCycle, totalDurationSec, emitted);
   }
 
-  private buildStage2FoldEventFromRadon(
-    boot: Stage2RadonChunkEvaluation,
-    isLiveBlockFold: boolean,
-    isPartialFlush: boolean,
-  ): Stage2FoldEvent {
+  private buildStage2FoldEventFromRadon(boot: Stage2RadonChunkEvaluation, isPartialFlush: boolean): Stage2FoldEvent {
     const foldedCycles = Math.max(1, boot.endCycle - boot.startCycle + 1);
     const durationSec = this.whitener.durationSec;
     const numBeatsTotal = Math.max(1, Math.floor(durationSec / this.nominalBeatIntervalSec));
@@ -1175,28 +1212,18 @@ export class TimegrapherStreamProcessor {
       lockedPhaseMs: boot.chunkLockedPhaseMs,
       secondaryLockedPhaseMs: boot.chunkSecondaryLockedPhaseMs,
       foldedBeatErrorMs: boot.chunkFoldedBeatErrorMs,
-      evenBinFloat: boot.chunkEvenBinFloat,
-      oddBinFloat: boot.chunkOddBinFloat,
-      parityShiftSec: boot.chunkParityShiftSec,
       coherentSnrGainDb: roundTo(10 * Math.log10(effectiveFoldBeats), 2),
       foldedPeakSnrDb: boot.chunkFoldedPeakSnrDb,
       twoPeakConcentration: boot.chunkTwoPeakConcentration,
-      ...this.pickerParams,
+      peakCorridorMs: this.pickerParams.peakCorridorMs,
       combCancellationEnabled: this.combCancellationEnabled,
-      combMinHarmonic: this.combMinHarmonic,
       combMaxHarmonic: this.combMaxHarmonic,
-      combMarginSigma: this.combMarginSigma,
       cancelledCombHarmonics: boot.chunkCancelledHarmonics,
       combSuppressionDb: boot.chunkCombSuppressionDb,
       hasGlobalEpochLock: boot.chunkHasEpochLock,
-      driftBinsPerSec: boot.chunkDriftBinsPerSec,
-      refCenterTimeSec: boot.chunkRefCenterTimeSec,
-      radonActive: boot.chunkRadonActive,
-      radonWindowSec: boot.chunkRadonWindowSec,
       radonRateSPerDay: boot.chunkRadonRateSPerDay,
-      isLiveBlockFold,
+      isLiveBlockFold: false,
       isPartialFlush,
-      foldedCycles,
     };
   }
 
@@ -1224,9 +1251,6 @@ export class TimegrapherStreamProcessor {
     const durationSec = this.whitener.durationSec;
     const numBeatsTotal = Math.max(1, Math.floor(durationSec / this.nominalBeatIntervalSec));
     const effectiveFoldBeats = Math.max(1, Math.min(numBeatsTotal, kCycles * consts.STAGE2_BEATS_PER_CYCLE));
-    const rateSPerDay = this.pll.driftRateSPerDay;
-    const driftBinsPerSec =
-      -(rateSPerDay / consts.SECONDS_PER_DAY) * ((this.numCycleBins * consts.MS_PER_SEC) / Math.max(1, this.cyclePeriodMs));
 
     return {
       bph: this.bph,
@@ -1244,28 +1268,18 @@ export class TimegrapherStreamProcessor {
       lockedPhaseMs: evalRes.primaryPhaseMs,
       secondaryLockedPhaseMs: evalRes.secondaryPhaseMs,
       foldedBeatErrorMs: evalRes.beatErrorMs,
-      evenBinFloat: evalRes.evenBinFloat,
-      oddBinFloat: evalRes.oddBinFloat,
-      parityShiftSec: evalRes.parityShiftSec,
       coherentSnrGainDb: roundTo(10 * Math.log10(effectiveFoldBeats), 2),
       foldedPeakSnrDb: evalRes.primarySnrDb,
       twoPeakConcentration: evalRes.twoPeakConcentration,
-      ...this.pickerParams,
+      peakCorridorMs: this.pickerParams.peakCorridorMs,
       combCancellationEnabled: this.combCancellationEnabled,
-      combMinHarmonic: this.combMinHarmonic,
       combMaxHarmonic: this.combMaxHarmonic,
-      combMarginSigma: this.combMarginSigma,
       cancelledCombHarmonics: foldRes.cancelledHarmonics,
       combSuppressionDb: foldRes.combSuppressionDb,
       hasGlobalEpochLock: true,
-      driftBinsPerSec,
-      refCenterTimeSec: roundTo(0.5 * (cStart + cEnd) * this.cyclePeriodSec, 3),
-      radonActive: true,
-      radonWindowSec: roundTo((kCycles * this.cyclePeriodMs) / consts.MS_PER_SEC, 2),
-      radonRateSPerDay: rateSPerDay,
+      radonRateSPerDay: this.pll.driftRateSPerDay,
       isLiveBlockFold: true,
       isPartialFlush,
-      foldedCycles: kCycles,
     };
   }
 }

@@ -17,14 +17,14 @@ import {
   StreamPipelineConfig,
   TimegrapherStreamProcessor,
   deriveCombMaxHarmonic,
-  resolveStage0BufferClock,
+  resolveBufferSampleClock,
 } from '../lib/dsp_pipeline/main';
 import {
   LIVE_TELEMETRY_INTERVAL_MS,
   MetricWindowOption,
   PipelineCollator,
   VisualWindowOption,
-  runStage5Regression,
+  regressWatchBeatPoints,
 } from '../lib/frontend/main';
 import { CompactSpectrogram } from '../components/timegrapher/CompactSpectrogram';
 import { TimegrapherWaterfall } from '../components/timegrapher/TimegrapherWaterfall';
@@ -53,9 +53,7 @@ export function TimegrapherPage() {
   if (!calibratorRef.current) {
     calibratorRef.current = new SampleClockCalibrator();
   }
-  const [calibratorSnapshot, setCalibratorSnapshot] = useState<SampleClockCalibrationSnapshot>(() =>
-    calibratorRef.current!.getSnapshot(),
-  );
+  const [calibratorSnapshot, setCalibratorSnapshot] = useState<SampleClockCalibrationSnapshot>(() => calibratorRef.current!.getSnapshot());
 
   const micMonitorRef = useRef<LiveMicrophoneMonitor | null>(null);
   const processorRef = useRef<TimegrapherStreamProcessor | null>(null);
@@ -115,7 +113,7 @@ export function TimegrapherPage() {
   }, []);
 
   const resolvedClock = useMemo(() => {
-    return resolveStage0BufferClock({
+    return resolveBufferSampleClock({
       nominalSampleRateHz: nominalSampleRate,
       stampedClock: liveClockStamp,
       config: clockConfig,
@@ -314,7 +312,7 @@ export function TimegrapherPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [resolvedClock, streamConfig, liveRevision]);
 
-  // 2) METRIC-ONLY PROJECTION: depends strictly on metricWindow (5 / 10 / 30 / 60 / 120s / 'last-lock')
+  // 2) METRIC-ONLY PROJECTION: depends strictly on metricWindow (10 / 30 / 60 / 120s / 'last-lock')
   //    Changing visualWindowSec NEVER triggers or alters this computation!
   const metricSnapshot = useMemo(() => {
     if (metricWindow === 'last-lock') {
@@ -336,7 +334,7 @@ export function TimegrapherPage() {
 
   // 3) STAGE 5 OLS REGRESSION ON METRIC SNAPSHOT ONLY
   const metricRegression = useMemo(() => {
-    return runStage5Regression(metricSnapshot.stage4, {
+    return regressWatchBeatPoints(metricSnapshot.stage4, {
       clockUncertaintyPpm: resolvedClock.uncertaintyPpm,
     });
   }, [metricSnapshot.stage4, resolvedClock.uncertaintyPpm]);
@@ -402,10 +400,7 @@ export function TimegrapherPage() {
   }, [isMicConnected]);
 
   const effectiveSlope = 1 + resolvedClock.appliedDriftPpm * 1e-6;
-  const calibratedElapsedSec = Math.max(
-    visualSnapshot.elapsedSec,
-    streamElapsedSec / (effectiveSlope > 0 ? effectiveSlope : 1),
-  );
+  const calibratedElapsedSec = Math.max(visualSnapshot.elapsedSec, streamElapsedSec / (effectiveSlope > 0 ? effectiveSlope : 1));
 
   return (
     <div className="min-h-screen lg:h-screen flex flex-col bg-[#070B14] text-slate-100 selection:bg-teal-500/25 selection:text-teal-200">

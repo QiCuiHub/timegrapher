@@ -1,12 +1,12 @@
 import React from 'react';
 import { Sparkles } from 'lucide-react';
-import { SoftSpectralWhiteningResult } from '../lib/dsp_pipeline/main';
+import { Stage1StreamMeta } from '../lib/dsp_pipeline/main';
 
 interface SoftSpectralWhiteningPanelProps {
   fMinHz: number;
   fMaxHz: number;
   whiteningGamma: number;
-  stage1Result: SoftSpectralWhiteningResult;
+  stage1Result: Stage1StreamMeta;
   onChangePassband: (fMinHz: number, fMaxHz: number) => void;
   onChangeWhiteningGamma: (gamma: number) => void;
 }

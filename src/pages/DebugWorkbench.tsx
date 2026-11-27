@@ -33,7 +33,7 @@ import {
   StreamPipelineConfig,
   TimegrapherStreamProcessor,
   deriveCombMaxHarmonic,
-  resolveStage0BufferClock,
+  resolveBufferSampleClock,
   streamClipThroughPipeline,
 } from '../lib/dsp_pipeline/main';
 import {
@@ -148,13 +148,13 @@ export function DebugWorkbench({ onNavigate }: DebugWorkbenchProps) {
   // Resolve Stage 0 clock for either the selected buffer or the live / frozen stream
   const pipelineBufferClock = useMemo(() => {
     if (pipelineMode === 'buffer') {
-      return resolveStage0BufferClock({
+      return resolveBufferSampleClock({
         nominalSampleRateHz: activeSignal.rawSampleRate,
         stampedClock: activeSignal.stampedClock,
         config: clockConfig,
       });
     }
-    return resolveStage0BufferClock({
+    return resolveBufferSampleClock({
       nominalSampleRateHz: liveNominalSampleRate,
       stampedClock: liveClockStamp,
       config: clockConfig,
@@ -530,7 +530,6 @@ export function DebugWorkbench({ onNavigate }: DebugWorkbenchProps) {
     const stampedClock = calibratorRef.current?.stampCurrentClock(deviceLabel);
     const captured = createSignalBufferFromPCM(samples, sampleRate, {
       label,
-      source: 'mic-spectrogram-snapshot',
       deviceLabel,
       stampedClock,
     });

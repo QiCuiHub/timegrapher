@@ -6,10 +6,11 @@ import {
   mapNormalizedToRgb,
   melToHz,
   normalizeDb,
+  resampleSpectrumToMelBins,
 } from '../../lib/spectrogramEngine';
 
 interface CompactSpectrogramProps {
-  /** Reads the latest raw time-domain PCM slice from either live microphone or demo stream */
+  /** Reads the latest raw time-domain PCM slice from the live microphone stream */
   readTimeDomainSamples: ((fftSize: number) => Float64Array) | null;
   sampleRate: number;
   isRunning: boolean;
@@ -44,39 +45,6 @@ function bandNormToFreq(norm: number): number {
   return melToHz(MIN_MEL + clamped * (MAX_MEL - MIN_MEL));
 }
 
-function resampleBandMelBins(frequencies: Float64Array, powerDbBins: Float64Array, numBins: number): Float64Array {
-  const out = new Float64Array(numBins);
-  const srcLen = Math.min(frequencies.length, powerDbBins.length);
-  if (srcLen < 2) {
-    out.fill(-120);
-    return out;
-  }
-  const df = Math.max(1e-6, frequencies[1] - frequencies[0]);
-  for (let m = 0; m < numBins; m++) {
-    const fLow = bandNormToFreq(m / numBins);
-    const fCenter = bandNormToFreq((m + 0.5) / numBins);
-    const fHigh = bandNormToFreq((m + 1) / numBins);
-    const idxLow = Math.ceil(fLow / df);
-    const idxHigh = Math.floor(fHigh / df);
-    if (idxHigh >= idxLow && idxLow < srcLen) {
-      let maxDb = -120;
-      const start = Math.max(0, idxLow);
-      const end = Math.min(srcLen - 1, idxHigh);
-      for (let k = start; k <= end; k++) {
-        if (powerDbBins[k] > maxDb) maxDb = powerDbBins[k];
-      }
-      out[m] = maxDb;
-    } else {
-      const exactIdx = Math.max(0, Math.min(srcLen - 1, fCenter / df));
-      const i0 = Math.floor(exactIdx);
-      const i1 = Math.min(srcLen - 1, i0 + 1);
-      const frac = exactIdx - i0;
-      out[m] = powerDbBins[i0] + (powerDbBins[i1] - powerDbBins[i0]) * frac;
-    }
-  }
-  return out;
-}
-
 export const CompactSpectrogram: React.FC<CompactSpectrogramProps> = ({
   readTimeDomainSamples,
   sampleRate,
@@ -88,7 +56,6 @@ export const CompactSpectrogram: React.FC<CompactSpectrogramProps> = ({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const offscreenRef = useRef<HTMLCanvasElement | null>(null);
   const sizeRef = useRef<{ width: number; height: number }>({ width: 960, height: 124 });
-  const elapsedRef = useRef<number>(0);
 
   const propsRef = useRef({ readTimeDomainSamples, sampleRate, isRunning, isActive });
   useEffect(() => {
@@ -199,10 +166,8 @@ export const CompactSpectrogram: React.FC<CompactSpectrogramProps> = ({
       const { readTimeDomainSamples: reader, sampleRate: sr, isRunning: running, isActive: active } = propsRef.current;
 
       if (active && running && reader && offCtx) {
-        elapsedRef.current += dtMs / 1000;
         const pcmSlice = reader(FFT_SIZE);
         const frame = computeMicrophoneSpectrogramFrame({
-          timestampSec: elapsedRef.current,
           pcmSamples: pcmSlice,
           sampleRate: sr || 48000,
           fftSize: FFT_SIZE,
@@ -215,11 +180,11 @@ export const CompactSpectrogram: React.FC<CompactSpectrogramProps> = ({
 
         offCtx.drawImage(offscreen, SCROLL_SPEED_PX, 0, plotW - SCROLL_SPEED_PX, plotH, 0, 0, plotW - SCROLL_SPEED_PX, plotH);
 
-        const melBins = resampleBandMelBins(frame.frequencies, frame.powerDbBins, DISPLAY_MEL_BINS);
+        const melBins = resampleSpectrumToMelBins(frame.frequencies, frame.powerDbBins, DISPLAY_MEL_BINS, MAX_FREQ_HZ, MIN_FREQ_HZ);
         const numBins = melBins.length;
         for (let b = 0; b < numBins; b++) {
           const norm = normalizeDb(melBins[b], -RANGE_DB, 0);
-          const [r, g, bl] = mapNormalizedToRgb(norm, 'viridis');
+          const [r, g, bl] = mapNormalizedToRgb(norm);
           const yTop = plotH - ((b + 1) / numBins) * plotH;
           const binH = Math.ceil(plotH / numBins) + 1;
           offCtx.fillStyle = `rgb(${r},${g},${bl})`;

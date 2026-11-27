@@ -9,7 +9,7 @@ import {
   Stage4MicroEvent,
   TimegrapherPllState,
   makeInitialKalmanCovariance,
-  resolveStage0BufferClock,
+  resolveBufferSampleClock,
   streamClipThroughPipeline,
 } from '../dsp_pipeline/main';
 import {
@@ -18,7 +18,6 @@ import {
   PipelineCollator,
   RawBeatTimestamp,
   regressWatchBeatPoints,
-  runStage5Regression,
 } from '../frontend/main';
 import { synthesizeWatchTimegrapherPcm } from '../syntheticWatchPcm';
 
@@ -116,7 +115,7 @@ test('Stage 5 LMS/MSAC consensus gate rejects 40% clustered bumps and single-par
   // 2) 5/10 odd beats shifted +4 ms (all 10 even beats clean)
   const oddCorrupt = makeBlocks(10);
   for (let b = 5; b < 10; b++) oddCorrupt[2 * b + 1].phaseDeviationMs += 4.0;
-  const rOdd = runStage5Regression(oddCorrupt, { bph });
+  const rOdd = regressWatchBeatPoints(oddCorrupt, { bph });
   assert.equal(rOdd.inlierCount, 15);
   assert.ok(Math.abs(rOdd.driftSecPerDay - trueDrift) < 0.2);
   assert.ok(Math.abs(rOdd.beatErrorMs - trueBeMs) < 0.05);
@@ -418,17 +417,17 @@ test('PipelineCollator dynamically scales Stage 0 wall-clock (+50 ppm / Auto / M
   const collator = new PipelineCollator();
   collator.ingest(events);
 
-  const clockBypass = resolveStage0BufferClock({
+  const clockBypass = resolveBufferSampleClock({
     nominalSampleRateHz: sampleRate,
     stampedClock: { deviceLabel: 'USB Mic', driftPpm: 50.0, uncertaintyPpm: 0.5 },
     config: { compensationMode: 'bypass', manualDriftPpm: -25.0 },
   });
-  const clockAuto = resolveStage0BufferClock({
+  const clockAuto = resolveBufferSampleClock({
     nominalSampleRateHz: sampleRate,
     stampedClock: { deviceLabel: 'USB Mic', driftPpm: 50.0, uncertaintyPpm: 0.5 },
     config: { compensationMode: 'auto', manualDriftPpm: -25.0 },
   });
-  const clockManual = resolveStage0BufferClock({
+  const clockManual = resolveBufferSampleClock({
     nominalSampleRateHz: sampleRate,
     stampedClock: { deviceLabel: 'USB Mic', driftPpm: 50.0, uncertaintyPpm: 0.5 },
     config: { compensationMode: 'manual', manualDriftPpm: -25.0 },
@@ -479,7 +478,6 @@ test('PipelineCollator rolling horizon (15s / 60s) clips points & lockTimeline t
       blockIdx: b,
       cStart,
       cEnd,
-      cMid,
       startTimeSec: cStart * (2 * T),
       endTimeSec: (cEnd + 1) * (2 * T),
       state: 'locked',
@@ -488,7 +486,6 @@ test('PipelineCollator rolling horizon (15s / 60s) clips points & lockTimeline t
           blockIdx: b,
           cStart,
           cEnd,
-          cMid,
           kalmanPeriodSec: actualT,
           segmentId: 0,
           gridIndex: gridEven,
@@ -501,7 +498,6 @@ test('PipelineCollator rolling horizon (15s / 60s) clips points & lockTimeline t
           blockIdx: b,
           cStart,
           cEnd,
-          cMid,
           kalmanPeriodSec: actualT,
           segmentId: 0,
           gridIndex: gridEven + 1,
@@ -567,7 +563,6 @@ test('PipelineCollator applies non-destructive Micro 3x shifts (1x -> 2x -> 3x) 
           blockIdx: b,
           cStart,
           cEnd,
-          cMid,
           startTimeSec: cStart * (2 * T),
           endTimeSec: (cEnd + 1) * (2 * T),
           state: 'locked',
@@ -576,7 +571,6 @@ test('PipelineCollator applies non-destructive Micro 3x shifts (1x -> 2x -> 3x) 
               blockIdx: b,
               cStart,
               cEnd,
-              cMid,
               kalmanPeriodSec: actualT,
               segmentId: 0,
               gridIndex: gridEven,
@@ -589,7 +583,6 @@ test('PipelineCollator applies non-destructive Micro 3x shifts (1x -> 2x -> 3x) 
               blockIdx: b,
               cStart,
               cEnd,
-              cMid,
               kalmanPeriodSec: actualT,
               segmentId: 0,
               gridIndex: gridEven + 1,
@@ -622,7 +615,6 @@ test('PipelineCollator applies non-destructive Micro 3x shifts (1x -> 2x -> 3x) 
       startCycle: 0,
       endCycle: cycles - 1,
       cycleCount: cycles,
-      foldRateHz: 2000,
       cyclePeriodMs: 1000 / 3,
       beatPeriodMs: 500 / 3,
       profile: new Float64Array(667),
@@ -682,32 +674,18 @@ test('PipelineCollator guards full M-beat Stage 2 fold against tiny <50% partial
     lockedPhaseMs: 50,
     secondaryLockedPhaseMs: 217,
     foldedBeatErrorMs: 0.35,
-    evenBinFloat: 100,
-    oddBinFloat: 434,
-    parityShiftSec: 0.00035,
     coherentSnrGainDb: 12.04,
     foldedPeakSnrDb: 34.0,
     twoPeakConcentration: 0.94,
-    minPeakSnrDb: 6,
-    minTwoPeakConcentration: 0.55,
-    maxBeatErrorMs: 10,
     peakCorridorMs: 10,
-    energyNoiseGateSigma: 2,
     combCancellationEnabled: true,
-    combMinHarmonic: 3,
     combMaxHarmonic: 24,
-    combMarginSigma: 3,
     cancelledCombHarmonics: [],
     combSuppressionDb: 0,
     hasGlobalEpochLock: true,
-    driftBinsPerSec: 0,
-    refCenterTimeSec: 1.33,
-    radonActive: true,
-    radonWindowSec: 2.67,
     radonRateSPerDay: 8.5,
     isLiveBlockFold: true,
     isPartialFlush: false,
-    foldedCycles: 8,
     ...overrides,
   });
 
@@ -715,7 +693,6 @@ test('PipelineCollator guards full M-beat Stage 2 fold against tiny <50% partial
   const fullFold = makeStage2Fold({ isPartialFlush: false, foldedPeakSnrDb: 34.0, durationSec: 5.33, numBeatsTotal: 32 });
   const partialTail = makeStage2Fold({
     isPartialFlush: true,
-    foldedCycles: 2,
     foldedPeakSnrDb: 11.0,
     masterFoldedProfile: new Float64Array(667).fill(0.1),
     durationSec: 6.0,
@@ -745,7 +722,6 @@ test('PipelineCollator guards full M-beat Stage 2 fold against tiny <50% partial
         blockIdx: Math.floor(start / batchSize),
         cStart: idx,
         cEnd: idx,
-        cMid: idx,
         kalmanPeriodSec: T,
         segmentId: 0,
         gridIndex: idx,
@@ -761,7 +737,6 @@ test('PipelineCollator guards full M-beat Stage 2 fold against tiny <50% partial
         blockIdx: Math.floor(start / batchSize),
         cStart: start,
         cEnd: start + count - 1,
-        cMid: start,
         startTimeSec: start * T,
         endTimeSec: (start + count) * T,
         state: 'locked',
@@ -869,7 +844,6 @@ test('PipelineCollator supports last-lock segment isolation and beat-anchored sh
           blockIdx: b,
           cStart,
           cEnd,
-          cMid,
           startTimeSec: cStart * (2 * T),
           endTimeSec: (cEnd + 1) * (2 * T),
           state: 'locked',
@@ -878,7 +852,6 @@ test('PipelineCollator supports last-lock segment isolation and beat-anchored sh
               blockIdx: b,
               cStart,
               cEnd,
-              cMid,
               kalmanPeriodSec: actualT0,
               segmentId: 0,
               gridIndex: gridEven,
@@ -891,7 +864,6 @@ test('PipelineCollator supports last-lock segment isolation and beat-anchored sh
               blockIdx: b,
               cStart,
               cEnd,
-              cMid,
               kalmanPeriodSec: actualT0,
               segmentId: 0,
               gridIndex: gridEven + 1,
@@ -918,7 +890,6 @@ test('PipelineCollator supports last-lock segment isolation and beat-anchored sh
         blockIdx: 4,
         cStart: 32,
         cEnd: 39,
-        cMid: 36,
         startTimeSec: 32 * (2 * T),
         endTimeSec: 40 * (2 * T),
         state: 'searching',
@@ -949,7 +920,6 @@ test('PipelineCollator supports last-lock segment isolation and beat-anchored sh
           blockIdx: bIdx,
           cStart,
           cEnd,
-          cMid,
           startTimeSec: cStart * (2 * T),
           endTimeSec: (cEnd + 1) * (2 * T),
           state: 'locked',
@@ -958,7 +928,6 @@ test('PipelineCollator supports last-lock segment isolation and beat-anchored sh
               blockIdx: bIdx,
               cStart,
               cEnd,
-              cMid,
               kalmanPeriodSec: actualT1,
               segmentId: 1,
               gridIndex: gridEven,
@@ -971,7 +940,6 @@ test('PipelineCollator supports last-lock segment isolation and beat-anchored sh
               blockIdx: bIdx,
               cStart,
               cEnd,
-              cMid,
               kalmanPeriodSec: actualT1,
               segmentId: 1,
               gridIndex: gridEven + 1,

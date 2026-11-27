@@ -1,6 +1,5 @@
-import { computeFFT, stdlib, highpassFilter, DEFAULT_HIGHPASS_CUTOFF_HZ } from './stdlibRuntime';
+import { computeFFT, computeRms, highpassFilter, DEFAULT_HIGHPASS_CUTOFF_HZ } from './stdlibRuntime';
 
-export type ColormapName = 'viridis' | 'inferno' | 'plasma' | 'cyan';
 export type SpectrogramWindowType = 'hanning' | 'blackman-harris';
 
 export function computeWindowDurationMs(windowPoints: number, rateHz: number): number {
@@ -13,18 +12,10 @@ export function formatWindowDurationMs(windowPoints: number, rateHz: number): st
 }
 
 export interface SpectrogramFrameResult {
-  timestampSec: number;
-  sampleRate: number;
-  windowLength: number;
   fftSize: number;
-  zeroPaddingFactor: number;
-  windowType: SpectrogramWindowType;
-  gainDb: number;
-  maxFreqHz: number;
   frequencies: Float64Array;
   powerDbBins: Float64Array;
   melPowerDbBins: Float64Array;
-  timeDomainSlice: Float64Array;
   peakFreqHz: number;
   peakPowerDb: number;
   rms: number;
@@ -69,7 +60,7 @@ export function melNormalizedToFreq(melNorm: number, maxFreqHz = 20000): number 
 
 /**
  * Resample linear-frequency FFT powerDbBins onto a uniform Mel-scale grid of `numMelBins` bins
- * spanning [0 Hz .. maxFreqHz]. Uses linear interpolation at low frequencies where Mel bins are
+ * spanning [minFreqHz .. maxFreqHz]. Uses linear interpolation at low frequencies where Mel bins are
  * narrower than FFT bin spacing, and max-pooling across covered FFT bins at high frequencies.
  */
 export function resampleSpectrumToMelBins(
@@ -77,6 +68,7 @@ export function resampleSpectrumToMelBins(
   powerDbBins: Float64Array,
   numMelBins = DEFAULT_MEL_BINS,
   maxFreqHz = 20000,
+  minFreqHz = 0,
 ): Float64Array {
   const out = new Float64Array(numMelBins);
   const srcLen = Math.min(frequencies.length, powerDbBins.length);
@@ -90,15 +82,14 @@ export function resampleSpectrumToMelBins(
   }
 
   const df = Math.max(1e-6, frequencies[1] - frequencies[0]);
+  const minMel = hzToMel(Math.max(0, minFreqHz));
+  const maxMel = hzToMel(Math.max(minFreqHz + 1, maxFreqHz));
+  const melSpan = maxMel - minMel;
 
   for (let m = 0; m < numMelBins; m++) {
-    const normLow = m / numMelBins;
-    const normCenter = (m + 0.5) / numMelBins;
-    const normHigh = (m + 1) / numMelBins;
-
-    const fLow = melNormalizedToFreq(normLow, maxFreqHz);
-    const fCenter = melNormalizedToFreq(normCenter, maxFreqHz);
-    const fHigh = melNormalizedToFreq(normHigh, maxFreqHz);
+    const fLow = melToHz(minMel + (m / numMelBins) * melSpan);
+    const fCenter = melToHz(minMel + ((m + 0.5) / numMelBins) * melSpan);
+    const fHigh = melToHz(minMel + ((m + 1) / numMelBins) * melSpan);
 
     const idxLow = Math.ceil(fLow / df);
     const idxHigh = Math.floor(fHigh / df);
@@ -125,36 +116,13 @@ export function resampleSpectrumToMelBins(
   return out;
 }
 
-const COLORMAP_STOPS: Record<ColormapName, [number, number, number][]> = {
-  viridis: [
-    [68, 1, 84],
-    [59, 82, 139],
-    [33, 145, 140],
-    [94, 201, 98],
-    [253, 231, 37],
-  ],
-  inferno: [
-    [4, 2, 18],
-    [87, 16, 110],
-    [188, 55, 84],
-    [249, 142, 9],
-    [252, 255, 164],
-  ],
-  plasma: [
-    [13, 8, 135],
-    [126, 3, 168],
-    [204, 71, 120],
-    [248, 149, 64],
-    [240, 249, 33],
-  ],
-  cyan: [
-    [7, 11, 22],
-    [12, 54, 92],
-    [6, 130, 178],
-    [34, 211, 238],
-    [224, 242, 254],
-  ],
-};
+const VIRIDIS_STOPS: [number, number, number][] = [
+  [68, 1, 84],
+  [59, 82, 139],
+  [33, 145, 140],
+  [94, 201, 98],
+  [253, 231, 37],
+];
 
 /**
  * Normalize a power dB value into [0, 1] given minDb and maxDb bounds
@@ -166,10 +134,10 @@ export function normalizeDb(powerDb: number, minDb = -85, maxDb = 0): number {
 }
 
 /**
- * Map a normalized [0, 1] intensity to an RGB tuple [r, g, b] for the given scientific colormap
+ * Map a normalized [0, 1] intensity to an RGB tuple [r, g, b] using the Viridis scientific colormap
  */
-export function mapNormalizedToRgb(t: number, colormap: ColormapName = 'viridis'): [number, number, number] {
-  const stops = COLORMAP_STOPS[colormap] ?? COLORMAP_STOPS.viridis;
+export function mapNormalizedToRgb(t: number): [number, number, number] {
+  const stops = VIRIDIS_STOPS;
   const clamped = Math.max(0, Math.min(1, Number.isFinite(t) ? t : 0));
   const scaled = clamped * (stops.length - 1);
   const idx = Math.min(stops.length - 2, Math.floor(scaled));
@@ -188,7 +156,6 @@ export function mapNormalizedToRgb(t: number, colormap: ColormapName = 'viridis'
  * with configurable Hanning / Blackman-Harris windowing, zero-padding factor, dB gain, and max frequency up to 20 kHz.
  */
 export function computeMicrophoneSpectrogramFrame(params: {
-  timestampSec: number;
   pcmSamples: ArrayLike<number>;
   sampleRate: number;
   fftSize?: number;
@@ -251,46 +218,29 @@ export function computeMicrophoneSpectrogramFrame(params: {
   const melPowerDbBins = resampleSpectrumToMelBins(frequencies, powerDbBins, DEFAULT_MEL_BINS, maxFreqHz);
 
   return {
-    timestampSec: params.timestampSec,
-    sampleRate,
-    windowLength,
     fftSize: fft.fftSize,
-    zeroPaddingFactor,
-    windowType,
-    gainDb,
-    maxFreqHz,
     frequencies,
     powerDbBins,
     melPowerDbBins,
-    timeDomainSlice: slice,
     peakFreqHz: Number(peakFreqHz.toFixed(1)),
     peakPowerDb: Number(peakPowerDb.toFixed(1)),
-    rms: Number(stdlib.stats.rms(slice).toFixed(4)),
+    rms: Number(computeRms(slice).toFixed(4)),
   };
 }
 
 export interface BufferSpectrogramMatrixResult {
-  columns: Float64Array[];
   melColumns: Float64Array[];
-  columnTimesSec: Float64Array;
-  frequencies: Float64Array;
-  averagePowerDbBins: Float64Array;
   melAveragePowerDbBins: Float64Array;
   peakFreqHz: number;
   peakPowerDb: number;
   rms: number;
   durationSec: number;
   sampleRate: number;
-  windowLength: number;
   fftSize: number;
-  zeroPaddingFactor: number;
-  windowType: SpectrogramWindowType;
-  gainDb: number;
-  maxFreqHz: number;
 }
 
 /**
- * Compute a full 2D STFT spectrogram matrix across an entire captured microphone PCM buffer.
+ * Compute a full 2D Mel-scale STFT spectrogram matrix across an entire captured microphone PCM buffer.
  * Uses uniform 75%-overlapping STFT windows (hop <= windowLength / 4) across the unmodified
  * PCM waveform and max-pools overlapping hops into each display column.
  */
@@ -327,12 +277,8 @@ export function computeBufferSpectrogramMatrix(params: {
   // 75% overlap (hop = windowLength / 4) ensures < 0.6 dB scallop loss for Blackman-Harris & Hanning windows
   const maxHop = Math.max(64, windowLength >> 2);
 
-  const columns: Float64Array[] = [];
   const melColumns: Float64Array[] = [];
-  const columnTimesSec = new Float64Array(numColumns);
-  let frequencies: Float64Array = new Float64Array(0);
-  let averagePowerDbBins: Float64Array = new Float64Array(0);
-  let melAveragePowerDbBins: Float64Array = new Float64Array(DEFAULT_MEL_BINS);
+  let melAveragePowerDbBins = new Float64Array(DEFAULT_MEL_BINS);
 
   let globalPeakFreqHz = 0;
   let globalPeakPowerDb = -120;
@@ -346,12 +292,8 @@ export function computeBufferSpectrogramMatrix(params: {
     const colSpan = colEnd - colStart;
     const colMid = Math.floor((colStart + colEnd) * 0.5);
 
-    const timestampSec = Math.min(totalSamples, colMid) / sampleRate;
-    columnTimesSec[c] = Number(timestampSec.toFixed(4));
-
     // Step uniformly across [colStart, colEnd) at maxHop so 100% of the buffer is covered with >=75% overlap
     const numHopsInCol = Math.max(1, Math.min(8, Math.ceil(colSpan / maxHop)));
-    let pooledPowerDb: Float64Array | null = null;
     let pooledMelDb: Float64Array | null = null;
 
     for (let h = 0; h < numHopsInCol; h++) {
@@ -364,7 +306,6 @@ export function computeBufferSpectrogramMatrix(params: {
       }
 
       const frame = computeMicrophoneSpectrogramFrame({
-        timestampSec,
         pcmSamples: sliceBuf,
         sampleRate,
         fftSize: windowLength,
@@ -378,20 +319,12 @@ export function computeBufferSpectrogramMatrix(params: {
 
       effectiveFftSize = frame.fftSize;
       if (c === 0 && h === 0) {
-        frequencies = frame.frequencies;
-        averagePowerDbBins = new Float64Array(frame.powerDbBins.length);
         melAveragePowerDbBins = new Float64Array(frame.melPowerDbBins.length);
       }
 
-      if (!pooledPowerDb || !pooledMelDb) {
-        pooledPowerDb = frame.powerDbBins;
+      if (!pooledMelDb) {
         pooledMelDb = frame.melPowerDbBins;
       } else {
-        for (let b = 0; b < pooledPowerDb.length; b++) {
-          if (frame.powerDbBins[b] > pooledPowerDb[b]) {
-            pooledPowerDb[b] = frame.powerDbBins[b];
-          }
-        }
         for (let m = 0; m < pooledMelDb.length; m++) {
           if (frame.melPowerDbBins[m] > pooledMelDb[m]) {
             pooledMelDb[m] = frame.melPowerDbBins[m];
@@ -405,44 +338,28 @@ export function computeBufferSpectrogramMatrix(params: {
       }
     }
 
-    const finalPowerDb = pooledPowerDb!;
     const finalMelDb = pooledMelDb!;
-    columns.push(finalPowerDb);
     melColumns.push(finalMelDb);
 
-    for (let b = 0; b < finalPowerDb.length; b++) {
-      averagePowerDbBins[b] += finalPowerDb[b] / numColumns;
-    }
     for (let m = 0; m < finalMelDb.length; m++) {
       melAveragePowerDbBins[m] += finalMelDb[m] / numColumns;
     }
   }
 
   const durationSec = Number((Math.max(1, totalSamples) / sampleRate).toFixed(3));
-  const bufferRms = Number(stdlib.stats.rms(activePcm).toFixed(4));
+  const bufferRms = Number(computeRms(activePcm).toFixed(4));
 
   return {
-    columns,
     melColumns,
-    columnTimesSec,
-    frequencies,
-    averagePowerDbBins,
     melAveragePowerDbBins,
     peakFreqHz: Number(globalPeakFreqHz.toFixed(1)),
     peakPowerDb: Number(globalPeakPowerDb.toFixed(1)),
     rms: bufferRms,
     durationSec,
     sampleRate,
-    windowLength,
     fftSize: effectiveFftSize,
-    zeroPaddingFactor: userZeroPad,
-    windowType,
-    gainDb,
-    maxFreqHz,
   };
 }
-
-export type SpectrogramScrollSpeed = 1 | 2 | 4 | 6 | 8;
 
 /**
  * Compute historical time offset (in seconds) for a cursor x-coordinate on the live scrolling waterfall

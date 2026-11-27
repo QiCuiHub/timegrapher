@@ -1,6 +1,6 @@
 import type {
   ResolvedBufferSampleClock,
-  SoftSpectralWhiteningResult,
+  Stage1StreamMeta,
   SubEpochFoldingResult,
   WatchBeatDataPoint,
   WatchBeatPointExtractionResult,
@@ -28,7 +28,6 @@ export interface WatchBeatRegressionPoint {
   nominalTimeSec: number;
   phaseDeviationMs: number;
   fittedDeviationMs: number;
-  residualMs: number;
   peakAmplitude: number;
   isInlier: boolean;
 }
@@ -52,8 +51,11 @@ export interface WatchTimegrapherRegressionOptions {
   clockUncertaintyPpm?: number | null;
 }
 
-export interface BeatRegressionFitSummary {
-  slopeMsPerSec: number;
+export interface WatchTimegrapherRegressionResult {
+  bph: number;
+  driftSlopeMsPerSec: number;
+  driftSecPerDay: number;
+  driftPpm: number;
   evenInterceptMs: number;
   oddInterceptMs: number;
   beatErrorMs: number;
@@ -66,14 +68,6 @@ export interface BeatRegressionFitSummary {
   beats: WatchBeatRegressionPoint[];
   segments: BeatRegressionSegmentFit[];
   unfilteredOlsDriftSecPerDay: number;
-  gatedOlsDriftSecPerDay: number;
-}
-
-export interface WatchTimegrapherRegressionResult extends BeatRegressionFitSummary {
-  bph: number;
-  driftSlopeMsPerSec: number;
-  driftSecPerDay: number;
-  driftPpm: number;
 }
 
 export interface SegmentIntercepts {
@@ -122,7 +116,7 @@ export interface LiveTelemetrySummary {
 }
 
 export interface CollatedPipelineSnapshot {
-  stage1: SoftSpectralWhiteningResult;
+  stage1: Stage1StreamMeta;
   stage2: SubEpochFoldingResult;
   stage4: WatchBeatPointExtractionResult;
   clock: ResolvedBufferSampleClock;

@@ -92,8 +92,6 @@ export const ENVELOPE_HOP_MS = MS_PER_SEC / DEFAULT_STAGE2_FOLD_RATE_HZ;
 export const DEFAULT_STAGE2_FALLBACK_CYCLE_PERIOD_MS = (STAGE2_BEATS_PER_CYCLE * SECONDS_PER_HOUR * MS_PER_SEC) / DEFAULT_WATCH_BPH;
 /** Fallback single-beat Tick period in ms derived from DEFAULT_WATCH_BPH */
 export const DEFAULT_STAGE2_FALLBACK_TICK_PERIOD_MS = DEFAULT_STAGE2_FALLBACK_CYCLE_PERIOD_MS / STAGE2_BEATS_PER_CYCLE;
-/** Nominal bootstrap window duration (sec) derived from bootstrapBeats at default BPH (~3.33 s) */
-export const BOOTSTRAP_WINDOW_SEC = (DEFAULT_RADON_BOOTSTRAP_BEATS * DEFAULT_STAGE2_FALLBACK_TICK_PERIOD_MS) / MS_PER_SEC;
 
 // -- Derived from TICK_BURST_WIDTH_MS (16 ms) --
 /** Default half-width (ms) of Tick and Tock integration/centroid corridors (0.625x burst = 10 ms) */
@@ -143,13 +141,9 @@ export function deriveCombMaxHarmonic(cyclePeriodMs: number, maxFreqHz = MAX_COM
 /** Default maximum harmonic divisor m_max at DEFAULT_WATCH_BPH (24 at 21,600 BPH -> 72 Hz) */
 export const DEFAULT_STAGE2_COMB_MAX_HARMONIC = deriveCombMaxHarmonic(DEFAULT_STAGE2_FALLBACK_CYCLE_PERIOD_MS);
 
-// -- Derived from DETECTION_GATE_SIGMA (3.5) & DEFAULT_STAGE2_MIN_PEAK_SNR_DB (6.0 dB) --
+// -- Derived from DEFAULT_STAGE2_MIN_PEAK_SNR_DB (6.0 dB) --
 /** Default floor for minimum folded Tock crest SNR above MAD noise floor (0.5x primary = 3.0 dB) */
 export const DEFAULT_STAGE2_MIN_SECONDARY_PEAK_SNR_DB = 0.5 * DEFAULT_STAGE2_MIN_PEAK_SNR_DB;
-/** Default minimum crest Z-score above median required before invoking FFT autocorrelation comb checks */
-export const DEFAULT_STAGE2_COMB_DETECTION_SIGMA = DETECTION_GATE_SIGMA;
-/** Finite-teeth Z-score threshold base for comb candidate validation */
-export const STAGE2_COMB_FINITE_TEETH_Z_BASE = DETECTION_GATE_SIGMA;
 
 // ============================================================================
 // 4. INTERNAL ALGORITHM HEURISTICS, CLAMP BOUNDS & STAGE 0 CONFIG
@@ -227,32 +221,6 @@ export const STAGE2_COMB_PARAM_BOUNDS = {
   marginSigma: { min: 0.5, max: 10.0 },
   maxPasses: { min: 1, max: 4 },
 } as const;
-/** Minimum cycle period (ms) clamped inside harmonic comb cancellation */
-export const STAGE2_COMB_MIN_CYCLE_PERIOD_MS = 50;
-/** Global-vs-lower-tail sigma inflation ratio triggering lower-tail floor rescue (>50% comb duty cycle) */
-export const STAGE2_COMB_MAD_INFLATION_RATIO = 1.8;
-/** Minimum sub-period bin length L_m required to test harmonic m */
-export const STAGE2_COMB_MIN_SUBPERIOD_BINS = 6;
-/** Lower-tail quantile used to estimate folded comb sub-profile baseline (immune to >50% dual-comb duty cycle) */
-export const STAGE2_COMB_BASE_QUANTILE = 0.15;
-/** Lower-quantile fraction used to estimate folded comb sub-profile floor dispersion sigma */
-export const STAGE2_COMB_LOWER_SLICE_QUANTILE = 0.4;
-/** Odd harmonic threshold at/above which 2 watch peaks are dropped per sub-phase */
-export const STAGE2_COMB_ODD_DROP_TWO_MIN_HARMONIC = 5;
-/** Occupancy quantile across kept non-watch teeth (rejects 50%-empty fake 2m doubling) */
-export const STAGE2_COMB_OCCUPANCY_QUANTILE = 0.35;
-/** Finite-teeth Z-score 1/sqrt(k) penalty scale for comb candidate validation */
-export const STAGE2_COMB_FINITE_TEETH_Z_SCALE = 4.5;
-/** Minimum secondary-pass peak score ratio relative to pass-0 peak score */
-export const STAGE2_COMB_SECONDARY_PASS_SCORE_RATIO = 0.15;
-/** Minimum occupancy excess as a fraction of folded comb peak excess */
-export const STAGE2_COMB_OCCUPANCY_MIN_PEAK_RATIO = 0.25;
-/** Minimum occupancy excess in current profile MAD sigma */
-export const STAGE2_COMB_OCCUPANCY_MIN_SIGMA = 2.0;
-/** Minimum excess above baseCm (in floor sigma) required to subtract a comb sub-phase bin */
-export const STAGE2_COMB_EXCESS_FLOOR_SIGMA = 0.5;
-/** Near-tie total-energy and per-tooth score ratio used when preferring higher harmonic m */
-export const STAGE2_COMB_CANDIDATE_ENERGY_TIE_RATIO = 0.75;
 /** Minimum Radon time span clamp (sec) when computing velocity trial count */
 export const STAGE2_RADON_MIN_SPAN_SEC = 0.5;
 /** Minimum number of coarse Radon velocity grid points */
@@ -269,6 +237,12 @@ export const STAGE2_EV_MIN_TRIALS = 16;
 export const STAGE2_EV_MIN_SECONDARY_SEARCH_BINS = 4;
 /** Lower quantile subtracted as baseline floor when building unit-L2 matched templates */
 export const STAGE2_TEMPLATE_FLOOR_QUANTILE = 0.15;
+/** Fraction trimmed from each tail when folding 2D cycle rows across a locked 1x block (10%-trimmed mean) */
+export const STAGE2_2D_TRIM_FRACTION = 0.1;
+/** Beat corridor half-width (ms) for computing per-bin signal power in exact MMSE Wiener weights */
+export const STAGE2_WIENER_BEAT_CORRIDOR_MS = 14.0;
+/** Quiet inter-beat exclusion half-width (ms) for computing per-bin noise floor in MMSE Wiener weights */
+export const STAGE2_WIENER_BG_EXCLUSION_MS = 24.0;
 
 // -- Stage 4: Kalman / PLL Process Noises, Lock Gates & Guard Internals --
 /** Minimum folded profile bin and template tap count required to evaluate circular NCC */
@@ -299,16 +273,36 @@ export const STAGE4_MICRO_REL_PROMINENCE_FLOOR = 0.05;
 export const STAGE4_MICRO_MAX_BURST_SPAN_DIFF_MS = 2.0;
 /** Minimum fraction of a full 3x super-fold required for a trailing partial tail when full passes already exist */
 export const STAGE4_MICRO_MIN_PARTIAL_BLOCK_RATIO = 0.5;
-/** Visual-only minimum circular Pearson NCC required for 0x unfolded single-cycle beat detection */
-export const STAGE4_UNFOLDED_MIN_NCC = 0.35;
-/** Visual-only half-width clamp (ms) for 0x unfolded single-cycle matched-filter search around Kalman prediction */
-export const STAGE4_UNFOLDED_SEARCH_RADIUS_MS = 4.5;
+/**
+ * Visual-only minimum circular Pearson NCC required for 0x unfolded single-cycle beat detection.
+ * Set to 0.45 (raised from 0.35) so scale-invariant NCC rejects noisy single-cycle clutter or
+ * residual comb spikes when the watch tick itself is weak.
+ */
+export const STAGE4_UNFOLDED_MIN_NCC = 0.45;
+/**
+ * Visual-only half-width clamp (ms) for 0x unfolded single-cycle matched-filter search around
+ * Kalman prediction. Kept at +/-3.0 ms (6 ms span, narrower than an 8.33 ms 120 Hz comb period)
+ * so drifting 0x detections do not stay glued to off-beat comb teeth across long transits.
+ */
+export const STAGE4_UNFOLDED_SEARCH_RADIUS_MS = 3.0;
+
+/**
+ * Minimum matched-corridor crest Z-score (amplitude / profSigma) required for a locked 1x Macro beat.
+ * Necessary with unbiased `-cMed` 2D comb subtraction: when a watch is removed while a strong comb
+ * keeps running, zero-mean comb residuals can occasionally pass scale-invariant NCC alone, so a
+ * 3.5 sigma crest gate guarantees prompt lock drop to `searching`.
+ */
+export const STAGE4_LOCKED_MIN_CREST_SIGMA = DETECTION_GATE_SIGMA;
 
 // -- Unified Streaming Pipeline Internals --
 /** Sliding Stage 1 2,000 Hz frameEnvelope retention horizon (sec) keeping long-run memory flat (< 1 MB) */
 export const STREAM_ENVELOPE_RETENTION_SEC = 60;
 /** Bulk compaction interval (sec) when advancing Stage 1 baseFrameIndex */
 export const STREAM_ENVELOPE_COMPACT_STEP_SEC = 15;
+/** Sliding Stage 1 2D passband ring retention (sec; covers max 40-beat block at 18,000 BPH = 8.0 s + drift margin) */
+export const STREAM_2D_RING_RETENTION_SEC = 12;
+/** Bulk compaction interval (sec) when advancing Stage 1 baseFrameIndex2D */
+export const STREAM_2D_RING_COMPACT_STEP_SEC = 4;
 /** Subsampling stride (in 2 kHz STFT frames) for Stage 1 rolling 2.5 s Rayleigh noise estimation */
 export const STREAM_NOISE_SUBSAMPLE_STRIDE = 4;
 /** Update interval (sec) for Stage 1 causal rolling 2.5 s Rayleigh noise floor (50% overlap) */

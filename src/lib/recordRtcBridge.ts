@@ -328,7 +328,6 @@ export async function connectLiveMicrophone(): Promise<LiveMicrophoneMonitor> {
       // Preserve exact hardware sample rate for Stages 1–5; createSignalBufferFromPCM generates WAV download blob
       return createSignalBufferFromPCM(rawSamples, rawRate, {
         label: `Mic Capture (${new Date().toLocaleTimeString()})`,
-        source: 'recordrtc-mic',
         deviceLabel,
         stampedClock,
       });

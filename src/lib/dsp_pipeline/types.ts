@@ -82,7 +82,6 @@ export interface SampleClockCalibrationSnapshot {
   appliedBiasSPerDay: number;
   liveDriftPpm: number | null;
   liveUncertaintyPpm: number | null;
-  slope: number;
   spanSec: number;
   observationCount: number;
   segmentCount: number;
@@ -128,21 +127,6 @@ export interface SoftSpectralWhiteningOptions {
   fMaxHz?: number;
   whiteningGamma?: number;
   windowDurationMs?: number;
-}
-
-export interface SoftSpectralWhiteningResult {
-  sampleRate: number;
-  durationSec: number;
-  fftSize: number;
-  hopSize: number;
-  frameRateHz: number;
-  numFrames: number;
-  fMinHz: number;
-  fMaxHz: number;
-  whiteningGamma: number;
-  windowDurationMs: number;
-  frameEnvelope: Float64Array;
-  activePassbandBins: number;
 }
 
 // ============================================================================
@@ -231,7 +215,15 @@ export interface Stage2CycleWindowFoldResult {
 export interface Stage2CycleWindowFoldInternalResult extends Stage2CycleWindowFoldResult {
   cancelledHarmonics: number[];
   combSuppressionDb: number;
-  stationaryComb: StationaryCombModel | null;
+}
+
+export interface Stage2Fold2DResult extends Stage2CycleWindowFoldInternalResult {
+  /** Raw unbiased per-bin folded profiles [numBins][numCycleBins] after per-bin `-cMed` comb removal */
+  binProfiles: Float64Array[];
+  /** Effective per-bin linear collapse weights applied to produce `profile` */
+  wienerWeights: Float64Array;
+  /** True when folded from Stage 1's 2D passband ring; false when falling back to 1D */
+  used2D: boolean;
 }
 
 export interface HarmonicCombCancellationOptions extends Partial<HarmonicCombParams> {
@@ -245,9 +237,10 @@ export interface HarmonicCombCancellationOptions extends Partial<HarmonicCombPar
 
 export interface HarmonicCombCancellationResult {
   profile: Float64Array;
+  /** Median watch-free comb template accumulated across passes */
   combTemplate: Float64Array;
-  /** Pure periodic upper-bound gate envelope used for stationary per-cycle adaptive shrinkage */
-  combUpperEnvelope: Float64Array;
+  /** Conservative upper subtraction envelope (kept-tooth max + marginSigma dispersion) */
+  combEnvelope: Float64Array;
   profMed: number;
   profSigma: number;
   cancelledHarmonics: number[];
@@ -255,23 +248,20 @@ export interface HarmonicCombCancellationResult {
 }
 
 export interface StationaryCombModel {
-  median: Float64Array;
-  upper: Float64Array;
+  envelope: Float64Array;
   profSigma: number;
   cancelledHarmonics: number[];
   combSuppressionDb: number;
 }
 
-export interface CombCandidate {
-  m: number;
-  Lm: number;
-  Um: number;
-  cm: Float64Array;
-  um: Float64Array;
-  toothSigma: Float64Array;
-  baseCm: number;
-  sigmaCm: number;
-  score: number;
+export interface Stage1Passband2DView {
+  /** Frame-major Float32Array [numFrames * numBins] of per-bin soft-whitened log1p(u^2 / sqrt(u^2 + gamma^2)) */
+  data: Float32Array;
+  numFrames: number;
+  numBins: number;
+  minBin: number;
+  baseFrameIndex: number;
+  totalFrames: number;
 }
 
 export interface Stage1WhiteningInput {
@@ -286,6 +276,8 @@ export interface Stage1WhiteningInput {
   baseFrameIndex?: number;
   /** Total frames emitted since stream t = 0 (>= baseFrameIndex + frameEnvelope.length) */
   totalFrames?: number;
+  /** Optional rolling 2D passband ring (unified with Stage 1 fMinHz..fMaxHz) for locked 2D Wiener folding */
+  passband2D?: Stage1Passband2DView;
 }
 
 export interface SubEpochFoldingOptions extends Partial<TwoPeakPickerParams>, Partial<Stage2CombConfig> {
@@ -295,7 +287,7 @@ export interface SubEpochFoldingOptions extends Partial<TwoPeakPickerParams>, Pa
   bootstrapBeats?: number;
 }
 
-export interface SubEpochFoldingResult extends TwoPeakPickerParams, Stage2CombConfig {
+export interface SubEpochFoldingResult {
   bph: number;
   durationSec: number;
   tickPeriodMs: number;
@@ -311,20 +303,16 @@ export interface SubEpochFoldingResult extends TwoPeakPickerParams, Stage2CombCo
   lockedPhaseMs: number;
   secondaryLockedPhaseMs: number;
   foldedBeatErrorMs: number;
-  evenBinFloat: number;
-  oddBinFloat: number;
-  parityShiftSec: number;
   coherentSnrGainDb: number;
   foldedPeakSnrDb: number;
   twoPeakConcentration: number;
+  peakCorridorMs: number;
+  combCancellationEnabled: boolean;
+  combMaxHarmonic: number;
   cancelledCombHarmonics: number[];
   combSuppressionDb: number;
   /** Two-Peak Energy Concentration outcome: true when a Radon/block window locked onto Tick+Tock */
   hasGlobalEpochLock: boolean;
-  driftBinsPerSec: number;
-  refCenterTimeSec: number;
-  radonActive: boolean;
-  radonWindowSec: number;
   radonRateSPerDay: number;
 }
 
@@ -336,7 +324,6 @@ export interface Stage2RadonChunkEvaluation {
   chunkRefCenterTimeSec: number;
   chunkDriftBinsPerSec: number;
   chunkRadonActive: boolean;
-  chunkRadonWindowSec: number;
   chunkRadonRateSPerDay: number;
   chunkLockedPhaseMs: number;
   chunkSecondaryLockedPhaseMs: number;
@@ -345,19 +332,19 @@ export interface Stage2RadonChunkEvaluation {
   chunkOddBinFloat: number;
   chunkParityShiftSec: number;
   chunkFoldedPeakSnrDb: number;
-  chunkSecondaryPeakSnrDb: number;
   chunkTwoPeakConcentration: number;
   chunkHasEpochLock: boolean;
   chunkCancelledHarmonics: number[];
   chunkCombSuppressionDb: number;
 }
 
-export interface Stage2BootstrapFoldInput extends Partial<
-  Pick<
-    SubEpochFoldingResult,
-    'candidateStartCycle' | 'hasGlobalEpochLock' | 'driftBinsPerSec' | 'refCenterTimeSec' | 'radonActive' | 'radonRateSPerDay'
-  >
-> {
+export interface Stage2BootstrapFoldInput {
+  candidateStartCycle?: number;
+  hasGlobalEpochLock?: boolean;
+  driftBinsPerSec?: number;
+  refCenterTimeSec?: number;
+  radonActive?: boolean;
+  radonRateSPerDay?: number;
   cyclePeriodMs: number;
   tickPeriodMs: number;
   masterFoldedProfile: Float64Array;
@@ -375,8 +362,6 @@ export interface BeatLockTimelineSegment {
   startTimeSec: number;
   endTimeSec: number;
   durationSec: number;
-  startBeatIndex: number;
-  endBeatIndex: number;
   beatCount: number;
 }
 
@@ -393,7 +378,6 @@ export interface WatchBeatDataPoint {
   nominalTimeSec: number;
   phaseDeviationMs: number;
   peakAmplitude: number;
-  matchedFilterCorr?: number;
 }
 
 export interface WatchBeatPointExtractionOptions {
@@ -429,8 +413,6 @@ export interface MicroOnsetFoldSnapshot {
   endCycle: number;
   /** Number of 2*T0 cycles folded (endCycle - startCycle + 1) */
   cycleCount: number;
-  /** Effective fold sample rate in Hz (e.g., 2,000 Hz -> 0.5 ms/bin) */
-  foldRateHz: number;
   /** Full 2*T0 cycle duration in ms */
   cyclePeriodMs: number;
   /** Local Kalman single-beat period T_beat used to de-slope this super-fold (ms) */
@@ -553,15 +535,12 @@ export interface Stage2FoldEvent extends SubEpochFoldingResult {
   isLiveBlockFold: boolean;
   /** True when emitted from flush() on a partial trailing block (< 50% of configured blockCycles) */
   isPartialFlush: boolean;
-  /** Number of 2*T0 cycles folded in this event */
-  foldedCycles: number;
 }
 
 export interface StreamedMacroBeat {
   blockIdx: number;
   cStart: number;
   cEnd: number;
-  cMid: number;
   kalmanPeriodSec: number;
   segmentId: number;
   /** Integer physical watch beat grid index (2 * watchCycleIdx + 0|1) */
@@ -577,7 +556,6 @@ export interface Stage4BlockEvent {
   blockIdx: number;
   cStart: number;
   cEnd: number;
-  cMid: number;
   startTimeSec: number;
   endTimeSec: number;
   state: BeatTrackerLockState;

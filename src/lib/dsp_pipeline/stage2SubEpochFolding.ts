@@ -1,10 +1,18 @@
 import { bphToTickPeriodMs, sanitizeWatchBph } from '../watchBph';
+import {
+  cancelKnownCombHarmonics,
+  cancelSubPeriodHarmonicComb,
+  extractCombMedianForHarmonics,
+  resolveCombParams,
+  subtractCombAtBin,
+  subtractUnbiasedCombForHarmonics,
+  toStationaryCombModel,
+} from './combFilter';
 import * as consts from './consts';
 import {
   circularBinDistance,
   clamp,
   computeArrayMedian,
-  computeMadSigma,
   computeMedianAndMadSigma,
   findPeakBin,
   refineParabolicPeakIndex,
@@ -15,15 +23,13 @@ import {
   wrapMod,
 } from './sharedMath';
 import type {
-  CombCandidate,
-  HarmonicCombCancellationOptions,
   HarmonicCombCancellationResult,
-  HarmonicCombParams,
   Stage1WhiteningInput,
   Stage2BootstrapFoldInput,
   Stage2CycleWindowFoldInternalResult,
   Stage2CycleWindowFoldRequest,
   Stage2CycleWindowFoldResult,
+  Stage2Fold2DResult,
   Stage2RadonChunkEvaluation,
   StationaryCombModel,
   SubEpochFoldingOptions,
@@ -243,334 +249,191 @@ export function evaluateTwoPeakConcentration(
   };
 }
 
-function resolveCombParams(
-  opts: Partial<HarmonicCombParams>,
-  cyclePeriodMs = consts.DEFAULT_STAGE2_FALLBACK_CYCLE_PERIOD_MS,
-): HarmonicCombParams {
-  const minHarmonic = clamp(
-    round(opts.minHarmonic ?? consts.DEFAULT_STAGE2_COMB_MIN_HARMONIC),
-    consts.STAGE2_COMB_PARAM_BOUNDS.minHarmonic.min,
-    consts.STAGE2_COMB_PARAM_BOUNDS.minHarmonic.max,
-  );
-  const maxHarmonic = clamp(
-    round(opts.maxHarmonic ?? consts.deriveCombMaxHarmonic(cyclePeriodMs)),
-    minHarmonic,
-    consts.STAGE2_COMB_PARAM_BOUNDS.maxHarmonicMax,
-  );
-  const marginSigma = clamp(
-    opts.marginSigma ?? consts.DEFAULT_STAGE2_COMB_MARGIN_SIGMA,
-    consts.STAGE2_COMB_PARAM_BOUNDS.marginSigma.min,
-    consts.STAGE2_COMB_PARAM_BOUNDS.marginSigma.max,
-  );
-  return { minHarmonic, maxHarmonic, marginSigma };
-}
-
 function foldSampledRows(cycleRows: readonly Float64Array[], nBins: number): Float64Array {
   const kCycles = cycleRows.length;
-  return Float64Array.from({ length: nBins }, (_, p) => {
-    if (kCycles <= 0) return 0;
-    if (kCycles === 1) return cycleRows[0][p];
-    const col = Float64Array.from(cycleRows, (row) => row[p]).sort();
-    const mid = kCycles >> 1;
-    return kCycles % 2 === 1 ? col[mid] : 0.5 * (col[mid - 1] + col[mid]);
-  });
-}
-
-/**
- * Quiet-gap floor & noise-sigma estimator for `cancelSubPeriodHarmonicComb`.
- * Uses a Gaussian-calibrated lower-tail floor (q05..q20) whenever wide/dual-pulse combs
- * cover >50% of bins and push the global median/MAD onto the comb teeth.
- */
-function estimateCombProfileFloor(profile: Float64Array, devsScratch: Float64Array): { med: number; sigma: number } {
-  const { med: curMed, sigma: curSigma } = computeMedianAndMadSigma(profile, devsScratch);
-  const n = profile.length;
-  if (n < 16) return { med: curMed, sigma: curSigma };
-
-  const sorted = Float64Array.from(profile).sort();
-  const q05 = sorted[floor(0.05 * n)] ?? 0;
-  const q15 = sorted[floor(consts.STAGE2_COMB_BASE_QUANTILE * n)] ?? 0;
-  const q20 = sorted[floor(0.2 * n)] ?? 0;
-  const lowerSlice = sorted.subarray(0, Math.max(4, floor(0.25 * n)));
-  // Calibrated to N(0,1): q20 - q05 = 0.803 sigma; lower-25% slice MAD*1.4826 = 0.483 sigma.
-  const lowerMad = computeMadSigma(lowerSlice, computeArrayMedian(lowerSlice));
-  const lowerSigma = Math.max(consts.EPS_SIGMA, (q20 - q05) / 0.803, lowerMad / 0.483);
-
-  if (curSigma > consts.STAGE2_COMB_MAD_INFLATION_RATIO * lowerSigma) {
-    return { med: q15, sigma: lowerSigma };
+  const out = new Float64Array(nBins);
+  if (kCycles <= 0) return out;
+  if (kCycles === 1) {
+    out.set(cycleRows[0].subarray(0, nBins));
+    return out;
   }
-  return { med: curMed, sigma: curSigma };
-}
-
-function computeFoldBaseStats(arr: Float64Array): {
-  base: number;
-  sigma: number;
-  peakExcess: number;
-} {
-  const sorted = Float64Array.from(arr).sort();
-  const n = sorted.length;
-  const base = sorted[floor(consts.STAGE2_COMB_BASE_QUANTILE * n)] ?? 0;
-  const q25 = sorted[floor(0.25 * n)] ?? 0;
-  const lowerSlice = sorted.subarray(0, Math.max(Math.min(n, 4), floor(consts.STAGE2_COMB_LOWER_SLICE_QUANTILE * n)));
-  const sigma = Math.max(consts.EPS_SIGMA, q25 - base, computeMadSigma(lowerSlice, computeArrayMedian(lowerSlice)));
-  const peakExcess = Math.max(0, (sorted[n - 1] ?? 0) - base);
-  return { base, sigma, peakExcess };
-}
-
-/** Adaptive SCAD/Garrote comb shrinkage: suppresses pure comb (<= cUp) to 0, relaxes to unbiased cMed on active peaks. */
-function applyAdaptiveCombShrinkage(excessVal: number, cMed: number, cUp: number): number {
-  if (excessVal <= 0 || cUp <= 0) return excessVal;
-  if (excessVal <= cUp) return 0;
-  const alpha = Math.min(1.0, (excessVal - cUp) / Math.max(consts.EPS_SIGMA, cUp - cMed));
-  return Math.max(0, excessVal - (cUp * (1 - alpha) + cMed * alpha));
-}
-
-function evaluateCombCandidate(
-  m: number,
-  excess: Float64Array,
-  curSigma: number,
-  pass: number,
-  firstPassPeakScore: number,
-  allScratch: Float64Array,
-  devsScratch: Float64Array,
-): CombCandidate | null {
-  const nBins = excess.length;
-  const Lm = nBins / m;
-  if (Lm < consts.STAGE2_COMB_MIN_SUBPERIOD_BINS) return null;
-  const Um = Math.max(consts.STAGE2_COMB_MIN_SUBPERIOD_BINS, round(Lm));
-  // Every even harmonic m maps both Tick and Tock onto the same sub-phase u, so drop 2 peaks
-  // for all even m (including m=4) and all m>=5; only odd m=3 has at most 1 watch peak per u.
-  const dropWatchPeaks = m % 2 === 0 || m >= consts.STAGE2_COMB_ODD_DROP_TWO_MIN_HARMONIC ? 2 : 1;
-  const effKeep = Math.max(2, m - dropWatchPeaks);
-
-  const cm = new Float64Array(Um);
-  const um = new Float64Array(Um);
-  const qOcc = new Float64Array(Um);
-  const toothSigma = new Float64Array(Um);
-  // Check occupancy at 35% of kept non-watch teeth: rejects fake 2m doubled harmonics
-  // (where 50% of positions are empty gaps) while tolerating up to ~30% notched teeth in dual combs.
-  const qOccIdx = floor(consts.STAGE2_COMB_OCCUPANCY_QUANTILE * effKeep);
-
-  for (let u = 0; u < Um; u++) {
-    const p0 = (u / Um) * Lm;
-    for (let j = 0; j < m; j++) {
-      allScratch[j] = sampleCatmullRom(excess, p0 + j * Lm, true, true);
-    }
-
-    const kept = allScratch.subarray(0, m).sort().subarray(0, effKeep);
-    const medVal = computeArrayMedian(kept);
-    cm[u] = medVal;
-    um[u] = kept[effKeep - 1];
-    qOcc[u] = kept[qOccIdx];
-    toothSigma[u] = computeMadSigma(kept, medVal, devsScratch);
-  }
-
-  const statsC = computeFoldBaseStats(cm);
-  const minFiniteTeethZ =
-    consts.STAGE2_COMB_FINITE_TEETH_Z_BASE + consts.STAGE2_COMB_FINITE_TEETH_Z_SCALE / Math.sqrt(Math.max(1, effKeep));
-  const secondaryFloor = pass > 0 ? consts.STAGE2_COMB_SECONDARY_PASS_SCORE_RATIO * firstPassPeakScore : 0;
-  const threshC = Math.max(minFiniteTeethZ * statsC.sigma, minFiniteTeethZ * curSigma, secondaryFloor);
-
-  if (statsC.peakExcess < threshC) return null;
-
-  const peakU = findPeakBin(cm, 0).bin;
-  const qOccExcess = Math.max(0, qOcc[peakU] - statsC.base);
-  if (
-    qOccExcess <
-    Math.max(consts.STAGE2_COMB_OCCUPANCY_MIN_PEAK_RATIO * statsC.peakExcess, consts.STAGE2_COMB_OCCUPANCY_MIN_SIGMA * curSigma)
-  ) {
-    return null;
-  }
-
-  return {
-    m,
-    Lm,
-    Um,
-    cm,
-    um,
-    toothSigma,
-    baseCm: statsC.base,
-    sigmaCm: statsC.sigma,
-    score: statsC.peakExcess,
-  };
-}
-
-function subtractCombEnvelope(
-  profile: Float64Array,
-  combTemplate: Float64Array,
-  combUpperEnvelope: Float64Array,
-  chosen: CombCandidate,
-  curMed: number,
-  curSigma: number,
-  marginSigma: number,
-): { profile: Float64Array; combTemplate: Float64Array; combUpperEnvelope: Float64Array; modified: boolean } {
-  const { Lm, Um, cm, um, toothSigma, baseCm, sigmaCm } = chosen;
-  const floorGate = baseCm + consts.STAGE2_COMB_EXCESS_FLOOR_SIGMA * Math.max(sigmaCm, curSigma);
-  const cMedSub = new Float64Array(Um);
-  const cUpSub = new Float64Array(Um);
-  for (let u = 0; u < Um; u++) {
-    if (cm[u] <= floorGate) continue;
-    const cMed = cm[u] - baseCm;
-    const cMax = Math.max(cMed, um[u] - baseCm);
-    cMedSub[u] = cMed;
-    cUpSub[u] = cMax + marginSigma * Math.max(toothSigma[u], sigmaCm);
-  }
-
-  const nBins = profile.length;
-  const nextProfile = new Float64Array(nBins);
-  const nextTemplate = Float64Array.from(combTemplate);
-  const nextUpper = Float64Array.from(combUpperEnvelope);
-  let modified = false;
-
+  const col = new Float64Array(kCycles);
+  const mid = kCycles >> 1;
+  const isOdd = kCycles % 2 === 1;
   for (let p = 0; p < nBins; p++) {
-    const prevVal = profile[p];
-    const uCoord = (p * Um) / Lm;
-    const cMed = sampleLinearCircular(cMedSub, uCoord);
-    const cUp = sampleLinearCircular(cUpSub, uCoord);
-    nextTemplate[p] += cMed;
-    nextUpper[p] += cUp;
-
-    if (prevVal <= curMed || cUp <= 0) {
-      nextProfile[p] = prevVal;
-    } else {
-      const nextVal = curMed + applyAdaptiveCombShrinkage(prevVal - curMed, cMed, cUp);
-      nextProfile[p] = nextVal;
-      if (prevVal > nextVal) modified = true;
+    for (let r = 0; r < kCycles; r++) {
+      col[r] = cycleRows[r][p];
     }
+    col.sort();
+    out[p] = isOdd ? col[mid] : 0.5 * (col[mid - 1] + col[mid]);
   }
-  if (!modified) {
-    return { profile, combTemplate, combUpperEnvelope, modified: false };
-  }
-  return {
-    profile: nextProfile,
-    combTemplate: nextTemplate,
-    combUpperEnvelope: nextUpper,
-    modified: true,
-  };
+  return out;
 }
 
 /**
- * STAGE 2 ORDER-STATISTIC SUB-PERIOD HARMONIC COMB CANCELLATION:
- * Directly folds sub-periods P_m = 2*T0 / m across m = minHarmonic..maxHarmonic while dropping
- * the top 2 teeth so Tick and Tock never enter the stationary comb template.
+ * 10%-trimmed mean across folded cycle rows per phase bin (falls back to median for <= 4 cycles).
+ * Lower variance than a pure median on K >= 10 cycles while still rejecting single-cycle bumps.
  */
-export function cancelSubPeriodHarmonicComb(
-  inputProfile: ArrayLike<number>,
-  options: HarmonicCombCancellationOptions,
-): HarmonicCombCancellationResult {
-  const nBins = inputProfile.length;
-  let profile: Float64Array = Float64Array.from(inputProfile);
-  let combTemplate: Float64Array = new Float64Array(nBins);
-  let combUpperEnvelope: Float64Array = new Float64Array(nBins);
-  if (nBins < consts.STAGE2_MIN_PROFILE_BINS) {
-    return {
-      profile,
-      combTemplate,
-      combUpperEnvelope,
-      profMed: 0,
-      profSigma: consts.EPS_SIGMA,
-      cancelledHarmonics: [],
-      combSuppressionDb: 0,
-    };
+function foldSampledRowsTrimmed(
+  cycleRows: readonly Float64Array[],
+  nBins: number,
+  trimFraction = consts.STAGE2_2D_TRIM_FRACTION,
+): Float64Array {
+  const kCycles = cycleRows.length;
+  if (kCycles <= 4) return foldSampledRows(cycleRows, nBins);
+  const trim = Math.max(1, Math.min((kCycles - 1) >> 1, floor(kCycles * trimFraction)));
+  const keepCount = kCycles - 2 * trim;
+  const col = new Float64Array(kCycles);
+  const out = new Float64Array(nBins);
+  for (let p = 0; p < nBins; p++) {
+    for (let r = 0; r < kCycles; r++) {
+      col[r] = cycleRows[r][p];
+    }
+    col.sort();
+    let sum = 0;
+    for (let i = trim; i < kCycles - trim; i++) {
+      sum += col[i];
+    }
+    out[p] = sum / keepCount;
+  }
+  return out;
+}
+
+/**
+ * Computes exact per-bin MMSE Wiener weights `w_b = SNR_b / (SNR_b + 1)` from a folded 2D block.
+ *
+ * Uses quiet inter-beat bins (> 24 ms from Tick & Tock) for per-bin noise power and beat corridors
+ * (<= 14 ms around Tick & Tock) for excess signal power. Returns both the raw bounded Wiener gains
+ * `wienerWeights` and noise-standardized linear collapse weights `effWeights` (normalized to sum=1)
+ * that can be frozen on Block 0 so subsequent locked 1x blocks apply a constant linear filter.
+ */
+export function computeWatchCaseWienerWeights(
+  binProfiles: readonly Float64Array[],
+  evenBinFloat: number,
+  oddBinFloat: number,
+  cyclePeriodMs: number,
+): { wienerWeights: Float64Array; effWeights: Float64Array } {
+  const numBins2D = binProfiles.length;
+  const wienerWeights = new Float64Array(numBins2D);
+  const effWeights = new Float64Array(numBins2D);
+  if (numBins2D === 0) return { wienerWeights, effWeights };
+
+  const nBins = binProfiles[0].length;
+  const safePeriodMs = Number.isFinite(cyclePeriodMs) && cyclePeriodMs > 0 ? cyclePeriodMs : consts.DEFAULT_STAGE2_FALLBACK_CYCLE_PERIOD_MS;
+  const binMs = safePeriodMs / Math.max(1, nBins);
+  const corridorBins = Math.max(1, round(consts.STAGE2_WIENER_BEAT_CORRIDOR_MS / binMs));
+  const bgExclBins = Math.max(corridorBins + 1, round(consts.STAGE2_WIENER_BG_EXCLUSION_MS / binMs));
+
+  const bgIndices: number[] = [];
+  const corridorIndices: number[] = [];
+  for (let p = 0; p < nBins; p++) {
+    const dE = Math.abs(circularBinDistance(p, evenBinFloat, nBins));
+    const dO = Math.abs(circularBinDistance(p, oddBinFloat, nBins));
+    const dMin = Math.min(dE, dO);
+    if (dMin <= corridorBins) corridorIndices.push(p);
+    else if (dMin > bgExclBins) bgIndices.push(p);
   }
 
-  const enabled = options.enabled ?? consts.DEFAULT_STAGE2_COMB_CANCELLATION_ENABLED;
-  const cyclePeriodMs = Math.max(
-    consts.STAGE2_COMB_MIN_CYCLE_PERIOD_MS,
-    options.cyclePeriodMs || consts.DEFAULT_STAGE2_FALLBACK_CYCLE_PERIOD_MS,
-  );
-  const { minHarmonic, maxHarmonic, marginSigma } = resolveCombParams(options, cyclePeriodMs);
-  const maxPasses = clamp(
-    options.maxPasses ?? consts.DEFAULT_STAGE2_COMB_MAX_PASSES,
-    consts.STAGE2_COMB_PARAM_BOUNDS.maxPasses.min,
-    consts.STAGE2_COMB_PARAM_BOUNDS.maxPasses.max,
-  );
+  const rawSigmas = new Float64Array(numBins2D);
+  const bgMeanSqArr = new Float64Array(numBins2D);
+  const corridorMeanSq = new Float64Array(numBins2D);
+  const liveSigmas: number[] = [];
+  const bgScratch = new Float64Array(bgIndices.length >= 8 ? bgIndices.length : nBins);
+  const devScratch = new Float64Array(bgScratch.length);
 
-  const devsScratch = new Float64Array(nBins);
-  const initStats = computeMedianAndMadSigma(profile, devsScratch);
-  if (!enabled) {
-    return {
-      profile,
-      combTemplate,
-      combUpperEnvelope,
-      profMed: initStats.med,
-      profSigma: initStats.sigma,
-      cancelledHarmonics: [],
-      combSuppressionDb: 0,
-    };
-  }
+  for (let b = 0; b < numBins2D; b++) {
+    const prof = binProfiles[b];
+    let maxAbs = 0;
+    for (let p = 0; p < nBins; p++) {
+      const a = Math.abs(prof[p]);
+      if (a > maxAbs) maxAbs = a;
+    }
+    if (maxAbs <= consts.EPS_NOISE_FLOOR) continue;
 
-  const allScratch = new Float64Array(maxHarmonic + 2);
-  const sampleDevsScratch = new Float64Array(maxHarmonic + 2);
-  const cancelledHarmonics: number[] = [];
-  let firstPassPeakScore = 0;
-  let initFloorSigma = initStats.sigma;
-
-  for (let pass = 0; pass < maxPasses; pass++) {
-    const { med: curMed, sigma: curSigma } = estimateCombProfileFloor(profile, devsScratch);
-    if (pass === 0) initFloorSigma = curSigma;
-    const excess = profile.map((v) => Math.max(0, v - curMed));
-    const maxExcess = excess.reduce((mx, v) => Math.max(mx, v), 0);
-
-    if (maxExcess <= consts.DEFAULT_STAGE2_COMB_DETECTION_SIGMA * curSigma) break;
-
-    const candidates = rangeInclusive(minHarmonic, maxHarmonic)
-      .filter((m) => !cancelledHarmonics.includes(m))
-      .map((m) => evaluateCombCandidate(m, excess, curSigma, pass, firstPassPeakScore, allScratch, sampleDevsScratch))
-      .filter((cand): cand is CombCandidate => cand !== null);
-
-    if (candidates.length === 0) break;
-
-    if (pass === 0) {
-      firstPassPeakScore = candidates.reduce((mx, c) => Math.max(mx, c.score), 0);
+    let med: number;
+    let sigma: number;
+    let bgMeanSq = 0;
+    if (bgIndices.length >= 8) {
+      for (let i = 0; i < bgIndices.length; i++) {
+        bgScratch[i] = prof[bgIndices[i]];
+      }
+      const stats = computeMedianAndMadSigma(bgScratch, devScratch);
+      med = stats.med;
+      sigma = stats.sigma;
+      for (let i = 0; i < bgIndices.length; i++) {
+        const d = bgScratch[i] - med;
+        bgMeanSq += d * d;
+      }
+      bgMeanSq /= bgIndices.length;
+    } else {
+      const stats = computeMedianAndMadSigma(prof, devScratch);
+      med = stats.med;
+      sigma = stats.sigma;
+      bgMeanSq = sigma * sigma;
     }
 
-    const bestTotalEnergy = candidates.reduce((mx, c) => Math.max(mx, c.m * c.score), 0);
-    const chosen = candidates.reduce((best, cand) => {
-      const e = cand.m * cand.score;
-      const bestE = best.m * best.score;
-
-      if (e < consts.STAGE2_COMB_CANDIDATE_ENERGY_TIE_RATIO * bestTotalEnergy) return best;
-      if (bestE < consts.STAGE2_COMB_CANDIDATE_ENERGY_TIE_RATIO * bestTotalEnergy) return cand;
-      if (cand.m > best.m && cand.score >= consts.STAGE2_COMB_CANDIDATE_ENERGY_TIE_RATIO * best.score) return cand;
-      if (cand.m === best.m && e > bestE) return cand;
-
-      return best;
-    });
-
-    const subtracted = subtractCombEnvelope(profile, combTemplate, combUpperEnvelope, chosen, curMed, curSigma, marginSigma);
-    if (!subtracted.modified) {
-      break;
+    let sumSq = 0;
+    for (let i = 0; i < corridorIndices.length; i++) {
+      const d = prof[corridorIndices[i]] - med;
+      sumSq += d * d;
     }
-    profile = subtracted.profile;
-    combTemplate = subtracted.combTemplate;
-    combUpperEnvelope = subtracted.combUpperEnvelope;
-    cancelledHarmonics.push(chosen.m);
+    rawSigmas[b] = sigma;
+    bgMeanSqArr[b] = bgMeanSq;
+    corridorMeanSq[b] = corridorIndices.length > 0 ? sumSq / corridorIndices.length : 0;
+    if (sigma > consts.EPS_NOISE_FLOOR) liveSigmas.push(sigma);
   }
 
-  if (cancelledHarmonics.length === 0) {
-    return {
-      profile,
-      combTemplate,
-      combUpperEnvelope,
-      profMed: initStats.med,
-      profSigma: initStats.sigma,
-      cancelledHarmonics,
-      combSuppressionDb: 0,
-    };
+  const medLiveSigma = liveSigmas.length > 0 ? computeArrayMedian(liveSigmas) : consts.EPS_NOISE_FLOOR;
+  const sigmaFloor = Math.max(consts.EPS_NOISE_FLOOR, 0.1 * medLiveSigma);
+  // Finite-sample variance-ratio null gate: pure-noise bins fluctuate above 1.0 by ~sqrt(2 / N_eff)
+  // across the ~2.5 ms-correlated corridor, so gate out < 2-SE noise fluctuations before weighting.
+  const effCorridorDof = Math.max(8, corridorIndices.length / 2.5);
+  const nullRatioGate = 1 + 2 * Math.sqrt(2 / effCorridorDof);
+
+  let sumEff = 0;
+  for (let b = 0; b < numBins2D; b++) {
+    const cSq = corridorMeanSq[b];
+    if (cSq <= consts.EPS_VARIANCE) continue;
+    const safeVar = Math.max(sigmaFloor * sigmaFloor, rawSigmas[b] * rawSigmas[b], bgMeanSqArr[b]);
+    const ratio = cSq / safeVar;
+    if (ratio <= nullRatioGate) continue;
+    const snrB = ratio - 1;
+    const wB = snrB / (snrB + 1);
+    wienerWeights[b] = wB;
+    const eff = wB / Math.sqrt(safeVar);
+    effWeights[b] = eff;
+    sumEff += eff;
   }
 
-  const postStats = computeMedianAndMadSigma(profile, devsScratch);
-  const finalSigma = Math.max(postStats.sigma, initFloorSigma);
+  if (sumEff > consts.EPS_DENOM) {
+    for (let b = 0; b < numBins2D; b++) {
+      effWeights[b] /= sumEff;
+    }
+  } else {
+    // Fallback to uniform weights if every bin had zero excess SNR
+    const u = 1 / numBins2D;
+    wienerWeights.fill(u);
+    effWeights.fill(u);
+  }
 
-  return {
-    profile,
-    combTemplate,
-    combUpperEnvelope,
-    profMed: postStats.med,
-    profSigma: finalSigma,
-    cancelledHarmonics,
-    combSuppressionDb: toSnrDb(findPeakBin(combTemplate, 0).val, finalSigma),
-  };
+  return { wienerWeights, effWeights };
+}
+
+/** Linearly collapses per-bin folded 2D profiles into a single 1D cycle profile using `effWeights`. */
+export function collapse2DWithWeights(binProfiles: readonly Float64Array[], effWeights: ArrayLike<number>): Float64Array {
+  const numBins2D = binProfiles.length;
+  if (numBins2D === 0) return new Float64Array(0);
+  const nBins = binProfiles[0].length;
+  const out = new Float64Array(nBins);
+  for (let b = 0; b < numBins2D; b++) {
+    const w = effWeights[b] ?? 0;
+    if (w === 0) continue;
+    const prof = binProfiles[b];
+    for (let p = 0; p < nBins; p++) {
+      out[p] += w * prof[p];
+    }
+  }
+  return out;
 }
 
 function buildStage2CycleFolderInternal(stage1WhiteningResult: Stage1WhiteningInput, options: SubEpochFoldingOptions = {}) {
@@ -627,7 +490,8 @@ function buildStage2CycleFolderInternal(stage1WhiteningResult: Stage1WhiteningIn
     const actCycleSec = beatsPerCycle * beatPeriodSec;
     const actBinStepSec = actCycleSec / nBins;
     const centerTimeBase = centerCycle * cyclePeriodSec;
-    const combLen = stationaryComb ? stationaryComb.median.length : 0;
+    const combEnv = stationaryComb?.envelope ?? null;
+    const combLen = combEnv ? combEnv.length : 0;
 
     const excessRows = Array.from({ length: kCycles }, (_, r) => {
       const cyc = startCycle + r;
@@ -643,14 +507,10 @@ function buildStage2CycleFolderInternal(stage1WhiteningResult: Stage1WhiteningIn
 
       return sampled.map((val, p) => {
         const excess = val - cycMed;
-        if (stationaryComb && combLen > 0 && excess > 0) {
+        if (combEnv && combLen > 0 && excess > 0) {
           const t = rowOriginSec + p * actBinStepSec;
           const statBin = ((t - cycTimeBase) / cyclePeriodSec) * combLen;
-          const cMed = sampleLinearCircular(stationaryComb.median, statBin);
-          const cUp = sampleLinearCircular(stationaryComb.upper, statBin);
-          if (cUp > 0) {
-            return applyAdaptiveCombShrinkage(excess, cMed, cUp);
-          }
+          return subtractCombAtBin(excess, combEnv, statBin);
         }
         return excess;
       });
@@ -674,16 +534,7 @@ function buildStage2CycleFolderInternal(stage1WhiteningResult: Stage1WhiteningIn
       maxHarmonic: combMaxHarmonic,
       marginSigma: combMarginSigma,
     });
-    const model: StationaryCombModel | null =
-      combRes.cancelledHarmonics.length > 0
-        ? {
-            median: combRes.combTemplate,
-            upper: combRes.combUpperEnvelope,
-            profSigma: combRes.profSigma,
-            cancelledHarmonics: combRes.cancelledHarmonics,
-            combSuppressionDb: combRes.combSuppressionDb,
-          }
-        : null;
+    const model = toStationaryCombModel(combRes);
     return { model, combRes };
   };
 
@@ -709,7 +560,6 @@ function buildStage2CycleFolderInternal(stage1WhiteningResult: Stage1WhiteningIn
           profSigma: combRes.profSigma,
           cancelledHarmonics: combRes.cancelledHarmonics,
           combSuppressionDb: combRes.combSuppressionDb,
-          stationaryComb: model,
         };
       }
       activeComb = model;
@@ -718,12 +568,16 @@ function buildStage2CycleFolderInternal(stage1WhiteningResult: Stage1WhiteningIn
     const cycleRows = sampleClippedCycles(start, end, request.centerCycle, activeBeatPeriodSec, nBins, activeComb);
     const rawProfile = foldSampledRows(cycleRows, nBins);
 
-    // Post-fold comb pass catches non-stationary / slightly off-nominal combs (e.g., 60.015 Hz mains
-    // or ADC-shifted hum) that smear out in the 0 ppm pre-check over long 3x super-folds and refocus
-    // once de-sloped along the watch's drift rate.
+    // Post-fold comb pass:
+    // 1. Mop up any leaked residual of already-confirmed `activeComb` harmonics (which can leak
+    //    when a slightly off-nominal comb smears in the 0 ppm pre-fold and re-focuses on de-slope,
+    //    while pre-fold zero-clamping inflates MAD enough to hide residuals from blind 4.5 sigma discovery).
+    // 2. Run blind discovery to catch non-stationary / drifting combs (e.g., 60.018 Hz) that
+    //    smeared completely in the 0 ppm pre-check and only refocus along the watch's drift slope.
     if (combCancellationEnabled) {
+      const moppedProfile = activeComb ? cancelKnownCombHarmonics(rawProfile, activeComb.cancelledHarmonics, combMarginSigma) : rawProfile;
       const actCycleMs = beatsPerCycle * activeBeatPeriodSec * consts.MS_PER_SEC;
-      const postComb = cancelSubPeriodHarmonicComb(rawProfile, {
+      const postComb = cancelSubPeriodHarmonicComb(moppedProfile, {
         cyclePeriodMs: actCycleMs,
         enabled: true,
         minHarmonic: combMinHarmonic,
@@ -739,7 +593,6 @@ function buildStage2CycleFolderInternal(stage1WhiteningResult: Stage1WhiteningIn
         profSigma: activeComb ? Math.max(postComb.profSigma, activeComb.profSigma) : postComb.profSigma,
         cancelledHarmonics: mergedHarmonics,
         combSuppressionDb: Math.max(activeComb?.combSuppressionDb ?? 0, postComb.combSuppressionDb),
-        stationaryComb: activeComb,
       };
     }
 
@@ -751,7 +604,6 @@ function buildStage2CycleFolderInternal(stage1WhiteningResult: Stage1WhiteningIn
       profSigma: activeComb ? Math.max(postSigma, activeComb.profSigma) : postSigma,
       cancelledHarmonics: activeComb ? activeComb.cancelledHarmonics : [],
       combSuppressionDb: activeComb ? activeComb.combSuppressionDb : 0,
-      stationaryComb: activeComb,
     };
   };
 
@@ -761,25 +613,292 @@ function buildStage2CycleFolderInternal(stage1WhiteningResult: Stage1WhiteningIn
   };
 
   /**
+   * Shared-harmonic fast 2D block fold:
+   *  1. Detects 0-ppm stationary comb harmonics `preHarms` ONCE on the 1D broadband mean of the 2D ring.
+   *  2. Per active frequency bin: subtracts unbiased `cMed` for `preHarms` (no margin, no zero-clamping),
+   *     samples de-sloped rows via a precomputed Catmull-Rom stencil, and folds via 10%-trimmed mean.
+   *  3. Detects post-fold harmonics ONCE on the broadband sum -> subtracts per-bin unbiased `cMed`.
+   *  4. Collapses 2D -> 1D with frozen MMSE Wiener `effWeights` (or uniform weights when learning Block 0).
+   */
+  const foldCycleWindow2D = (
+    request: Stage2CycleWindowFoldRequest,
+    fold2DOptions: {
+      frozenEffWeights?: Float64Array | null;
+    } = {},
+  ): Stage2Fold2DResult => {
+    const pass2D = s1.passband2D;
+    const nBins = Math.max(consts.STAGE2_MIN_CYCLE_BINS, request.numCycleBins ?? numPhaseBins);
+    const start = Math.max(0, request.startCycle);
+    const end = Math.min(numCyclesTotal - 1, Math.max(start, request.endCycle));
+    const activeBeatPeriodSec =
+      request.beatPeriodSec !== undefined && Number.isFinite(request.beatPeriodSec) ? request.beatPeriodSec : nominalBeatIntervalSec;
+
+    const fallbackTo1D = (): Stage2Fold2DResult => {
+      const res1D = foldCycleWindowInternal(request);
+      return {
+        ...res1D,
+        binProfiles: [],
+        wienerWeights: new Float64Array(0),
+        used2D: false,
+      };
+    };
+
+    if (!pass2D || pass2D.numFrames < 4 || pass2D.numBins <= 0) {
+      return fallbackTo1D();
+    }
+
+    const kCycles = Math.max(1, end - start + 1);
+    const actCycleSec = beatsPerCycle * activeBeatPeriodSec;
+    const centerTimeBase = request.centerCycle * cyclePeriodSec;
+    const base2D = pass2D.baseFrameIndex;
+    const numFrames2D = pass2D.numFrames;
+    const numBins2D = pass2D.numBins;
+    const data2D = pass2D.data;
+
+    // Check that the earliest needed frame of this window is still inside the rolling 2D ring
+    const earliestT = Math.min(start * cyclePeriodSec, centerTimeBase + (start - request.centerCycle) * actCycleSec);
+    const earliestLocalPos = (earliestT * sampleRate - halfS1Fft) / s1HopSize - base2D;
+    if (earliestLocalPos < -2) {
+      return fallbackTo1D();
+    }
+
+    // Precompute Catmull-Rom 4-tap stencil once for all `kCycles * nBins` points (reused across all frequency bins)
+    const buildStencil = (beatPerSec: number) => {
+      const rowCycleSec = beatsPerCycle * beatPerSec;
+      const rowBinStepSec = rowCycleSec / nBins;
+      const totalPts = kCycles * nBins;
+      const i0Arr = new Int32Array(totalPts);
+      const i1Arr = new Int32Array(totalPts);
+      const i2Arr = new Int32Array(totalPts);
+      const i3Arr = new Int32Array(totalPts);
+      const w0Arr = new Float64Array(totalPts);
+      const w1Arr = new Float64Array(totalPts);
+      const w2Arr = new Float64Array(totalPts);
+      const w3Arr = new Float64Array(totalPts);
+      const statBinArr = new Float64Array(totalPts);
+
+      let minF = numFrames2D;
+      let maxF = -1;
+      for (let r = 0; r < kCycles; r++) {
+        const cyc = start + r;
+        const rowOriginSec = centerTimeBase + (cyc - request.centerCycle) * rowCycleSec;
+        const cycTimeBase = cyc * cyclePeriodSec;
+        const rowBase = r * nBins;
+        for (let p = 0; p < nBins; p++) {
+          const idx = rowBase + p;
+          const t = rowOriginSec + p * rowBinStepSec;
+          statBinArr[idx] = ((t - cycTimeBase) / cyclePeriodSec) * nBins;
+          const pos = (t * sampleRate - halfS1Fft) / s1HopSize - base2D;
+          if (pos < 0 || pos > numFrames2D - 1) {
+            i0Arr[idx] = -1;
+            continue;
+          }
+          const i1 = floor(pos);
+          const frac = pos - i1;
+          const frac2 = frac * frac;
+          const frac3 = frac2 * frac;
+          const i0 = Math.max(0, i1 - 1);
+          const i2 = Math.min(numFrames2D - 1, i1 + 1);
+          const i3 = Math.min(numFrames2D - 1, i1 + 2);
+          if (i0 < minF) minF = i0;
+          if (i3 > maxF) maxF = i3;
+          i0Arr[idx] = i0 * numBins2D;
+          i1Arr[idx] = i1 * numBins2D;
+          i2Arr[idx] = i2 * numBins2D;
+          i3Arr[idx] = i3 * numBins2D;
+          w0Arr[idx] = 0.5 * (-frac + 2 * frac2 - frac3);
+          w1Arr[idx] = 0.5 * (2 - 5 * frac2 + 3 * frac3);
+          w2Arr[idx] = 0.5 * (frac + 4 * frac2 - 3 * frac3);
+          w3Arr[idx] = 0.5 * (-frac2 + frac3);
+        }
+      }
+      return { i0Arr, i1Arr, i2Arr, i3Arr, w0Arr, w1Arr, w2Arr, w3Arr, statBinArr, minF, maxF };
+    };
+
+    const sampleBinRowsWithStencil = (
+      stencil: ReturnType<typeof buildStencil>,
+      binOffset: number,
+      combMedian?: Float64Array | null,
+    ): Float64Array[] => {
+      const { i0Arr, i1Arr, i2Arr, i3Arr, w0Arr, w1Arr, w2Arr, w3Arr, statBinArr } = stencil;
+      const rows: Float64Array[] = new Array(kCycles);
+      const sampled = new Float64Array(nBins);
+      for (let r = 0; r < kCycles; r++) {
+        const rowBase = r * nBins;
+        for (let p = 0; p < nBins; p++) {
+          const idx = rowBase + p;
+          const o0 = i0Arr[idx];
+          if (o0 < 0) {
+            sampled[p] = 0;
+            continue;
+          }
+          const v =
+            w0Arr[idx] * data2D[o0 + binOffset] +
+            w1Arr[idx] * data2D[i1Arr[idx] + binOffset] +
+            w2Arr[idx] * data2D[i2Arr[idx] + binOffset] +
+            w3Arr[idx] * data2D[i3Arr[idx] + binOffset];
+          sampled[p] = v > 0 ? v : 0;
+        }
+        const cycMed = computeArrayMedian(sampled);
+        const row = new Float64Array(nBins);
+        for (let p = 0; p < nBins; p++) {
+          let ex = sampled[p] - cycMed;
+          if (combMedian) {
+            // Unbiased `-cMed` subtraction without zero-clamping so noise stays symmetric for trimmed folding.
+            ex -= sampleLinearCircular(combMedian, statBinArr[rowBase + p]);
+          }
+          row[p] = ex;
+        }
+        rows[r] = row;
+      }
+
+      // Per-cycle outlier cap (2x median row peak)
+      const sortedPeaks = Float64Array.from(rows, (row) => {
+        let mx = 0;
+        for (let p = 0; p < nBins; p++) if (row[p] > mx) mx = row[p];
+        return mx;
+      }).sort();
+      const typPeak = sortedPeaks[kCycles >> 1] ?? consts.EPS_TIME_SEC;
+      const rawClipCap = Math.max(consts.EPS_SIGMA, typPeak * consts.STAGE2_CYCLE_CLIP_PEAK_MULTIPLIER);
+      for (let r = 0; r < kCycles; r++) {
+        const row = rows[r];
+        for (let p = 0; p < nBins; p++) {
+          if (row[p] > rawClipCap) row[p] = rawClipCap;
+        }
+      }
+      return rows;
+    };
+
+    // Step 1: Detect 0-ppm stationary comb harmonics ONCE on the 1D broadband mean across all 2D bins
+    const isZeroSlope = Math.abs(activeBeatPeriodSec - nominalBeatIntervalSec) <= consts.EPS_TIME_SEC;
+    let preHarms: number[] = [];
+    let preSuppDb = 0;
+    let zeroStencil: ReturnType<typeof buildStencil> | null = null;
+
+    if (combCancellationEnabled) {
+      zeroStencil = buildStencil(nominalBeatIntervalSec);
+      if (zeroStencil.maxF >= zeroStencil.minF) {
+        const invB = 1 / numBins2D;
+        const zeroBbRows: Float64Array[] = new Array(kCycles);
+        const { i0Arr, i1Arr, i2Arr, i3Arr, w0Arr, w1Arr, w2Arr, w3Arr } = zeroStencil;
+        // Precompute broadband frame mean only for [minF..maxF]
+        const spanF = zeroStencil.maxF - zeroStencil.minF + 1;
+        const bbFrame = new Float64Array(spanF);
+        for (let f = 0; f < spanF; f++) {
+          const baseOff = (zeroStencil.minF + f) * numBins2D;
+          let s = 0;
+          for (let b = 0; b < numBins2D; b++) s += data2D[baseOff + b];
+          bbFrame[f] = s * invB;
+        }
+        const fMinOff = zeroStencil.minF;
+        for (let r = 0; r < kCycles; r++) {
+          const rowBase = r * nBins;
+          const sampled = new Float64Array(nBins);
+          for (let p = 0; p < nBins; p++) {
+            const idx = rowBase + p;
+            const o0 = i0Arr[idx];
+            if (o0 < 0) continue;
+            const v =
+              w0Arr[idx] * bbFrame[o0 / numBins2D - fMinOff] +
+              w1Arr[idx] * bbFrame[i1Arr[idx] / numBins2D - fMinOff] +
+              w2Arr[idx] * bbFrame[i2Arr[idx] / numBins2D - fMinOff] +
+              w3Arr[idx] * bbFrame[i3Arr[idx] / numBins2D - fMinOff];
+            sampled[p] = v > 0 ? v : 0;
+          }
+          const med = computeArrayMedian(sampled);
+          for (let p = 0; p < nBins; p++) sampled[p] -= med;
+          zeroBbRows[r] = sampled;
+        }
+        const zeroBbFold = foldSampledRows(zeroBbRows, nBins);
+        const preComb = cancelSubPeriodHarmonicComb(zeroBbFold, {
+          cyclePeriodMs,
+          enabled: true,
+          minHarmonic: combMinHarmonic,
+          maxHarmonic: combMaxHarmonic,
+          marginSigma: combMarginSigma,
+        });
+        preHarms = preComb.cancelledHarmonics;
+        preSuppDb = preComb.combSuppressionDb;
+      }
+    }
+
+    // Step 2: Per-bin unbiased pre-fold subtraction (when preHarms exist) + de-sloped 10%-trimmed fold
+    const activeStencil = isZeroSlope && zeroStencil ? zeroStencil : buildStencil(activeBeatPeriodSec);
+    const binProfiles: Float64Array[] = new Array(numBins2D);
+    for (let b = 0; b < numBins2D; b++) {
+      let cMedPre: Float64Array | null = null;
+      if (preHarms.length > 0 && zeroStencil) {
+        const zeroBinRows = sampleBinRowsWithStencil(zeroStencil, b);
+        const zeroBinFold = foldSampledRows(zeroBinRows, nBins);
+        cMedPre = extractCombMedianForHarmonics(zeroBinFold, preHarms);
+      }
+      const deSlopedRows = sampleBinRowsWithStencil(activeStencil, b, cMedPre);
+      binProfiles[b] = foldSampledRowsTrimmed(deSlopedRows, nBins);
+    }
+
+    // Step 3: Post-fold 1D harmonic discovery ONCE on broadband sum -> per-bin unbiased `-cMed` mop-up
+    let cancelledHarmonics = [...preHarms];
+    let combSuppressionDb = preSuppDb;
+
+    if (combCancellationEnabled) {
+      const invB = 1 / numBins2D;
+      const postBb = new Float64Array(nBins);
+      for (let b = 0; b < numBins2D; b++) {
+        const prof = binProfiles[b];
+        for (let p = 0; p < nBins; p++) postBb[p] += prof[p] * invB;
+      }
+      const actCycleMs = actCycleSec * consts.MS_PER_SEC;
+      const postComb = cancelSubPeriodHarmonicComb(postBb, {
+        cyclePeriodMs: actCycleMs,
+        enabled: true,
+        minHarmonic: combMinHarmonic,
+        maxHarmonic: combMaxHarmonic,
+        marginSigma: combMarginSigma,
+      });
+      const postHarms = [...new Set([...preHarms, ...postComb.cancelledHarmonics])];
+      if (postHarms.length > 0) {
+        for (let b = 0; b < numBins2D; b++) {
+          binProfiles[b] = subtractUnbiasedCombForHarmonics(binProfiles[b], postHarms);
+        }
+      }
+      cancelledHarmonics = postHarms;
+      combSuppressionDb = Math.max(preSuppDb, postComb.combSuppressionDb);
+    }
+
+    // Step 4: Collapse 2D -> 1D with frozen MMSE Wiener effWeights (or uniform fallback)
+    const supplied = fold2DOptions.frozenEffWeights;
+    const activeWeights = supplied && supplied.length === numBins2D ? supplied : new Float64Array(numBins2D).fill(1 / numBins2D);
+    const profile = collapse2DWithWeights(binProfiles, activeWeights);
+    const { med: profMed, sigma: profSigma } = computeMedianAndMadSigma(profile, new Float64Array(nBins));
+
+    return {
+      profile,
+      profMed,
+      profSigma,
+      cancelledHarmonics,
+      combSuppressionDb,
+      binProfiles,
+      wienerWeights: activeWeights,
+      used2D: true,
+    };
+  };
+
+  /**
    * 0x Unfolded per-cycle profile extractor: slices a single 2*T0 nominal cycle from Stage 1's 2,000 Hz
-   * envelope (`halfS1Fft`-aligned Catmull-Rom) with optional stationary comb shrinkage for visual-only
-   * 0x matched-filter beat detection.
+   * envelope (`halfS1Fft`-aligned Catmull-Rom) and cancels any Stage-2-confirmed comb harmonics directly
+   * on this cycle before positive-excess clamping for visual-only 0x matched-filter beat detection.
    */
   const extractUnfoldedCycleProfile = (
     cycleIndex: number,
     extractOptions: {
-      stationaryComb?: StationaryCombModel | null;
+      combHarmonics?: readonly number[];
       numCycleBins?: number;
     } = {},
-  ): {
-    rawProfile: Float64Array;
-    profMed: number;
-  } => {
+  ): Float64Array => {
     const nBins = Math.max(consts.STAGE2_MIN_CYCLE_BINS, extractOptions.numCycleBins ?? numPhaseBins);
     const binStepSec = cyclePeriodSec / nBins;
     const cycTimeBase = cycleIndex * cyclePeriodSec;
-    const comb = combCancellationEnabled ? (extractOptions.stationaryComb ?? null) : null;
-    const combLen = comb ? comb.median.length : 0;
+    const activeHarmonics = combCancellationEnabled ? (extractOptions.combHarmonics ?? []) : [];
 
     const sampled = new Float64Array(nBins);
     for (let p = 0; p < nBins; p++) {
@@ -788,29 +907,20 @@ function buildStage2CycleFolderInternal(stage1WhiteningResult: Stage1WhiteningIn
       sampled[p] = localPos >= 0 && localPos <= localFrames - 1 ? sampleCatmullRom(whitenedFrameEnvelope, localPos) : 0;
     }
 
+    // Center before per-cycle comb cancellation (leaving negatives intact so the quiet floor stays unbiased).
     const cycMed = computeArrayMedian(sampled);
-    const rawProfile = new Float64Array(nBins);
+    const centered = new Float64Array(nBins);
     for (let p = 0; p < nBins; p++) {
-      let ex = sampled[p] - cycMed;
-      if (ex <= 0) {
-        rawProfile[p] = 0;
-        continue;
-      }
-      if (comb && combLen > 0) {
-        const statBin = (p / nBins) * combLen;
-        const cMed = sampleLinearCircular(comb.median, statBin);
-        const cUp = sampleLinearCircular(comb.upper, statBin);
-        if (cUp > 0) {
-          ex = applyAdaptiveCombShrinkage(ex, cMed, cUp);
-        }
-      }
-      rawProfile[p] = ex;
+      centered[p] = sampled[p] - cycMed;
     }
 
-    return {
-      rawProfile,
-      profMed: 0,
-    };
+    const cleaned = activeHarmonics.length > 0 ? cancelKnownCombHarmonics(centered, activeHarmonics, combMarginSigma) : centered;
+    const rawProfile = new Float64Array(nBins);
+    for (let p = 0; p < nBins; p++) {
+      rawProfile[p] = cleaned[p] > 0 ? cleaned[p] : 0;
+    }
+
+    return rawProfile;
   };
 
   return {
@@ -833,6 +943,7 @@ function buildStage2CycleFolderInternal(stage1WhiteningResult: Stage1WhiteningIn
     detectStationaryComb,
     foldCycleWindowInternal,
     foldCycleWindow,
+    foldCycleWindow2D,
     extractUnfoldedCycleProfile,
   };
 }
@@ -865,6 +976,7 @@ export function createStage2StreamingFolder(stage1WhiteningResult: Stage1Whiteni
     detectStationaryComb,
     foldCycleWindowInternal,
     foldCycleWindow,
+    foldCycleWindow2D,
     extractUnfoldedCycleProfile,
   } = folder;
 
@@ -891,7 +1003,6 @@ export function createStage2StreamingFolder(stage1WhiteningResult: Stage1Whiteni
 
     let chunkDriftBinsPerSec = 0;
     let chunkRadonActive = false;
-    const chunkRadonWindowSec = roundTo((chunkCycleCount * cyclePeriodMs) / consts.MS_PER_SEC, 2);
     let chunkRadonRateSPerDay = 0;
 
     let preSweepComb: StationaryCombModel | null | undefined = undefined;
@@ -907,7 +1018,7 @@ export function createStage2StreamingFolder(stage1WhiteningResult: Stage1Whiteni
       const cycleProfiles = cycleRows.map((row) =>
         row.map((v, p) => {
           if (v <= 0) return 0;
-          return preSweepComb ? applyAdaptiveCombShrinkage(v, preSweepComb.median[p], preSweepComb.upper[p]) : v;
+          return preSweepComb ? Math.max(0, v - preSweepComb.envelope[p]) : v;
         }),
       );
 
@@ -1030,7 +1141,6 @@ export function createStage2StreamingFolder(stage1WhiteningResult: Stage1Whiteni
       chunkRefCenterTimeSec,
       chunkDriftBinsPerSec,
       chunkRadonActive,
-      chunkRadonWindowSec,
       chunkRadonRateSPerDay,
       chunkLockedPhaseMs: masterEval.primaryPhaseMs,
       chunkSecondaryLockedPhaseMs: masterEval.secondaryPhaseMs,
@@ -1039,7 +1149,6 @@ export function createStage2StreamingFolder(stage1WhiteningResult: Stage1Whiteni
       chunkOddBinFloat: masterEval.oddBinFloat,
       chunkParityShiftSec: masterEval.parityShiftSec,
       chunkFoldedPeakSnrDb: masterEval.primarySnrDb,
-      chunkSecondaryPeakSnrDb: masterEval.secondarySnrDb,
       chunkTwoPeakConcentration: masterEval.twoPeakConcentration,
       chunkHasEpochLock,
       chunkCancelledHarmonics,
@@ -1082,6 +1191,7 @@ export function createStage2StreamingFolder(stage1WhiteningResult: Stage1Whiteni
     combMarginSigma,
     foldCycleWindow,
     foldCycleWindowInternal,
+    foldCycleWindow2D,
     extractUnfoldedCycleProfile,
     executeRadonOnCycleChunk,
     toBootstrapFoldInput,

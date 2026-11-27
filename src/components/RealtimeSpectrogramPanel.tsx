@@ -1,9 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Play, Pause, Camera, Mic, Volume2, Square, Radio } from 'lucide-react';
 import {
-  ColormapName,
   SpectrogramWindowType,
-  SpectrogramScrollSpeed,
   BufferSpectrogramMatrixResult,
   computeMicrophoneSpectrogramFrame,
   computeBufferSpectrogramMatrix,
@@ -37,9 +35,8 @@ const CANVAS_HEIGHT = 210;
 const WATERFALL_WIDTH = 620;
 const PROFILE_WIDTH = CANVAS_WIDTH - WATERFALL_WIDTH;
 
-const FIXED_COLORMAP: ColormapName = 'viridis';
 const FIXED_MAX_FREQ_HZ = 20000;
-const FIXED_SCROLL_SPEED_PX: SpectrogramScrollSpeed = 1;
+const FIXED_SCROLL_SPEED_PX = 1;
 
 export const RealtimeSpectrogramPanel: React.FC<RealtimeSpectrogramPanelProps> = ({
   micMonitor,
@@ -61,22 +58,16 @@ export const RealtimeSpectrogramPanel: React.FC<RealtimeSpectrogramPanelProps> =
   const [fftSize, setFftSize] = useState<number>(512);
   const [highpassCutoffHz, setHighpassCutoffHz] = useState<number>(2500);
 
-  const colormap = FIXED_COLORMAP;
-  const maxFreqHz = FIXED_MAX_FREQ_HZ;
-  const scrollSpeedPx = FIXED_SCROLL_SPEED_PX;
-
   const [telemetry, setTelemetry] = useState<{
     peakFreqHz: number;
     peakPowerDb: number;
     rms: number;
     sampleRate: number;
-    effectiveFftBins: number;
   }>({
     peakFreqHz: activeBuffer.dominantFreqHz,
     peakPowerDb: activeBuffer.dominantPowerDb,
     rms: activeBuffer.stats.rms,
     sampleRate: activeBuffer.rawSampleRate,
-    effectiveFftBins: 512,
   });
 
   const [hoverProbe, setHoverProbe] = useState<{
@@ -96,19 +87,13 @@ export const RealtimeSpectrogramPanel: React.FC<RealtimeSpectrogramPanelProps> =
   const configRef = useRef({
     isRunning,
     spectrogramMode,
-    colormap,
     windowType,
     zeroPaddingFactor,
-    maxFreqHz,
     rangeDb,
     gainDb,
     fftSize,
-    scrollSpeedPx,
     highpassCutoffHz,
   });
-
-  const latestSliceRef = useRef<Float64Array>(new Float64Array(512));
-  const elapsedSecRef = useRef<number>(0);
 
   useEffect(() => {
     micMonitorRef.current = micMonitor;
@@ -122,29 +107,14 @@ export const RealtimeSpectrogramPanel: React.FC<RealtimeSpectrogramPanelProps> =
     configRef.current = {
       isRunning,
       spectrogramMode,
-      colormap,
       windowType,
       zeroPaddingFactor,
-      maxFreqHz,
       rangeDb,
       gainDb,
       fftSize,
-      scrollSpeedPx,
       highpassCutoffHz,
     };
-  }, [
-    isRunning,
-    spectrogramMode,
-    colormap,
-    windowType,
-    zeroPaddingFactor,
-    maxFreqHz,
-    rangeDb,
-    gainDb,
-    fftSize,
-    scrollSpeedPx,
-    highpassCutoffHz,
-  ]);
+  }, [isRunning, spectrogramMode, windowType, zeroPaddingFactor, rangeDb, gainDb, fftSize, highpassCutoffHz]);
 
   // Recompute static 2D spectrogram offscreen image whenever activeBuffer or DSP settings change
   useEffect(() => {
@@ -153,7 +123,7 @@ export const RealtimeSpectrogramPanel: React.FC<RealtimeSpectrogramPanelProps> =
       sampleRate: activeBuffer.rawSampleRate,
       numColumns: WATERFALL_WIDTH,
       fftSize,
-      maxFreqHz,
+      maxFreqHz: FIXED_MAX_FREQ_HZ,
       gainDb,
       windowType,
       zeroPaddingFactor,
@@ -184,7 +154,7 @@ export const RealtimeSpectrogramPanel: React.FC<RealtimeSpectrogramPanelProps> =
 
         for (let b = 0; b < numBins; b++) {
           const norm = normalizeDb(colBins[b], -rangeDb, 0);
-          const [r, g, bl] = mapNormalizedToRgb(norm, colormap);
+          const [r, g, bl] = mapNormalizedToRgb(norm);
           const yTop = CANVAS_HEIGHT - ((b + 1) / numBins) * CANVAS_HEIGHT;
           const binHeight = Math.ceil(CANVAS_HEIGHT / numBins) + 1;
           bCtx.fillStyle = `rgb(${r},${g},${bl})`;
@@ -199,10 +169,9 @@ export const RealtimeSpectrogramPanel: React.FC<RealtimeSpectrogramPanelProps> =
         peakPowerDb: matrix.peakPowerDb,
         rms: matrix.rms,
         sampleRate: matrix.sampleRate,
-        effectiveFftBins: matrix.fftSize,
       });
     }
-  }, [activeBuffer, spectrogramMode, colormap, windowType, zeroPaddingFactor, maxFreqHz, rangeDb, gainDb, fftSize, highpassCutoffHz]);
+  }, [activeBuffer, spectrogramMode, windowType, zeroPaddingFactor, rangeDb, gainDb, fftSize, highpassCutoffHz]);
 
   // Mount canvas & single animation loop
   useEffect(() => {
@@ -250,8 +219,8 @@ export const RealtimeSpectrogramPanel: React.FC<RealtimeSpectrogramPanelProps> =
 
       const melGridFreqsHz = [500, 1500, 4000, 10000];
       for (const freqHz of melGridFreqsHz) {
-        if (freqHz >= cfg.maxFreqHz) continue;
-        const melNorm = freqToMelNormalized(freqHz, cfg.maxFreqHz);
+        if (freqHz >= FIXED_MAX_FREQ_HZ) continue;
+        const melNorm = freqToMelNormalized(freqHz, FIXED_MAX_FREQ_HZ);
         const y = Math.round(CANVAS_HEIGHT * (1 - melNorm)) + 0.5;
         const melVal = Math.round(hzToMel(freqHz));
         ctx.beginPath();
@@ -321,7 +290,7 @@ export const RealtimeSpectrogramPanel: React.FC<RealtimeSpectrogramPanelProps> =
         ctx.stroke();
 
         if (peakFreqHz > 0) {
-          const peakMelNorm = freqToMelNormalized(peakFreqHz, cfg.maxFreqHz);
+          const peakMelNorm = freqToMelNormalized(peakFreqHz, FIXED_MAX_FREQ_HZ);
           const peakY = CANVAS_HEIGHT * (1 - peakMelNorm);
           ctx.fillStyle = '#F59E0B';
           ctx.beginPath();
@@ -379,30 +348,27 @@ export const RealtimeSpectrogramPanel: React.FC<RealtimeSpectrogramPanelProps> =
       }
 
       if (cfg.isRunning && offCtx) {
-        elapsedSecRef.current += dtMs / 1000;
         const pcmSlice = monitor.readTimeDomainSamples(cfg.fftSize);
-        latestSliceRef.current = pcmSlice;
 
         const frame = computeMicrophoneSpectrogramFrame({
-          timestampSec: elapsedSecRef.current,
           pcmSamples: pcmSlice,
           sampleRate: monitor.sampleRate,
           fftSize: cfg.fftSize,
-          maxFreqHz: cfg.maxFreqHz,
+          maxFreqHz: FIXED_MAX_FREQ_HZ,
           gainDb: cfg.gainDb,
           windowType: cfg.windowType,
           zeroPaddingFactor: cfg.zeroPaddingFactor,
           highpassCutoffHz: cfg.highpassCutoffHz,
         });
 
-        const stepPx = cfg.scrollSpeedPx;
+        const stepPx = FIXED_SCROLL_SPEED_PX;
         offCtx.drawImage(offscreen, stepPx, 0, WATERFALL_WIDTH - stepPx, CANVAS_HEIGHT, 0, 0, WATERFALL_WIDTH - stepPx, CANVAS_HEIGHT);
 
         const activeMelBins = frame.melPowerDbBins;
         const numBins = activeMelBins.length;
         for (let b = 0; b < numBins; b++) {
           const norm = normalizeDb(activeMelBins[b], -cfg.rangeDb, 0);
-          const [r, g, bl] = mapNormalizedToRgb(norm, cfg.colormap);
+          const [r, g, bl] = mapNormalizedToRgb(norm);
           const yTop = CANVAS_HEIGHT - ((b + 1) / numBins) * CANVAS_HEIGHT;
           const binHeight = Math.ceil(CANVAS_HEIGHT / numBins) + 1;
           offCtx.fillStyle = `rgb(${r},${g},${bl})`;
@@ -418,7 +384,6 @@ export const RealtimeSpectrogramPanel: React.FC<RealtimeSpectrogramPanelProps> =
             peakPowerDb: frame.peakPowerDb,
             rms: frame.rms,
             sampleRate: monitor.sampleRate,
-            effectiveFftBins: frame.fftSize,
           });
         }
       }
@@ -440,7 +405,7 @@ export const RealtimeSpectrogramPanel: React.FC<RealtimeSpectrogramPanelProps> =
     const y = (e.clientY - rect.top) * scaleY;
 
     const melNorm = Math.max(0, Math.min(1, 1 - y / CANVAS_HEIGHT));
-    const freqHz = Number(melNormalizedToFreq(melNorm, maxFreqHz).toFixed(1));
+    const freqHz = Number(melNormalizedToFreq(melNorm, FIXED_MAX_FREQ_HZ).toFixed(1));
     const mel = Math.round(hzToMel(freqHz));
 
     if (spectrogramMode === 'buffer' && bufferMatrixRef.current) {
@@ -456,18 +421,18 @@ export const RealtimeSpectrogramPanel: React.FC<RealtimeSpectrogramPanelProps> =
       return;
     }
 
-    const timeOffsetSec = computeWaterfallTimeOffsetSec(x, WATERFALL_WIDTH, scrollSpeedPx);
+    const timeOffsetSec = computeWaterfallTimeOffsetSec(x, WATERFALL_WIDTH, FIXED_SCROLL_SPEED_PX);
     setHoverProbe({ freqHz, mel, timeOffsetSec });
   };
 
   const handleFreezeFrame = () => {
     const monitor = micMonitorRef.current;
-    const src = monitor ? monitor.readTimeDomainSamples(1024) : latestSliceRef.current;
-    const sr = monitor ? monitor.sampleRate : telemetry.sampleRate;
-    onCaptureFrame(src, sr, `Mic Spectrogram Snapshot (${telemetry.peakFreqHz.toFixed(1)} Hz Peak)`);
+    if (!monitor) return;
+    const src = monitor.readTimeDomainSamples(1024);
+    onCaptureFrame(src, monitor.sampleRate, `Mic Spectrogram Snapshot (${telemetry.peakFreqHz.toFixed(1)} Hz Peak)`);
   };
 
-  const isPlayingRawBuffer = playbackState.isPlaying && playbackState.bufferId === activeBuffer.id;
+  const isPlayingBuffer = playbackState.isPlaying && playbackState.bufferId === activeBuffer.id;
 
   const effectiveSampleRate =
     spectrogramMode === 'buffer' ? Math.max(1000, activeBuffer.rawSampleRate) : Math.max(1000, telemetry.sampleRate || 48000);
@@ -624,12 +589,12 @@ export const RealtimeSpectrogramPanel: React.FC<RealtimeSpectrogramPanelProps> =
             <button
               type="button"
               data-testid="spectrogram-play-buffer-btn"
-              onClick={() => (isPlayingRawBuffer ? onStopPlayback() : onPlayBuffer(activeBuffer))}
+              onClick={() => (isPlayingBuffer ? onStopPlayback() : onPlayBuffer(activeBuffer))}
               className={`inline-flex items-center gap-1.5 px-3 py-1 text-xs font-medium rounded transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
-                isPlayingRawBuffer ? 'bg-amber-600 hover:bg-amber-700 text-white' : 'bg-cyan-600 hover:bg-cyan-700 text-white'
+                isPlayingBuffer ? 'bg-amber-600 hover:bg-amber-700 text-white' : 'bg-cyan-600 hover:bg-cyan-700 text-white'
               }`}
             >
-              {isPlayingRawBuffer ? (
+              {isPlayingBuffer ? (
                 <>
                   <Square className="w-3 h-3 fill-current" />
                   <span>
@@ -743,9 +708,7 @@ export const RealtimeSpectrogramPanel: React.FC<RealtimeSpectrogramPanelProps> =
               <span>Hover canvas for Mel-scale crosshair frequency probe</span>
             )}
             <span aria-hidden="true">·</span>
-            <span>
-              Scale: Mel (0–{(maxFreqHz / 1000).toFixed(0)} kHz, {colormap})
-            </span>
+            <span>Scale: Mel (0–{(FIXED_MAX_FREQ_HZ / 1000).toFixed(0)} kHz, viridis)</span>
           </div>
         </div>
       </div>

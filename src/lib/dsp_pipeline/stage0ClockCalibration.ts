@@ -218,7 +218,6 @@ export function estimateSampleClockDrift(
     appliedBiasSPerDay,
     liveDriftPpm,
     liveUncertaintyPpm,
-    slope: effectiveSlope,
     spanSec: totalSpanSec,
     observationCount: totalPoints,
     segmentCount: segments.length,

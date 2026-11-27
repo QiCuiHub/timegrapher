@@ -24,8 +24,8 @@ export class BufferAudioPlayer {
   public async playBuffer(buffer: ActiveSignalBuffer): Promise<void> {
     this.stop();
 
-    const samples = buffer.rawSamples?.length ? buffer.rawSamples : buffer.samples;
-    const sampleRate = buffer.rawSampleRate || buffer.sampleRate || 16000;
+    const samples = buffer.rawSamples;
+    const sampleRate = buffer.rawSampleRate || 48000;
     if (!samples || samples.length === 0) return;
 
     this.durationSec = Math.max(0.05, samples.length / sampleRate);

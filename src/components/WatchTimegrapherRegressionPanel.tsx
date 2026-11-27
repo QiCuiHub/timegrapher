@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Activity, Eye, EyeOff, RotateCcw } from 'lucide-react';
 import type { WatchBeatDataPoint, WatchBeatPointExtractionResult } from '../lib/dsp_pipeline/main';
-import { LIVE_HORIZON_PRESETS_SEC, PipelineMode, runStage5Regression } from '../lib/frontend/main';
+import { LIVE_HORIZON_PRESETS_SEC, PipelineMode, regressWatchBeatPoints } from '../lib/frontend/main';
 
 interface WatchTimegrapherRegressionPanelProps {
   extractionResult: WatchBeatPointExtractionResult;
@@ -37,7 +37,7 @@ export const WatchTimegrapherRegressionPanel: React.FC<WatchTimegrapherRegressio
 
   // Stage 5: Pure linear regression on the extracted beat data points from Stage 4
   const analysis = useMemo(() => {
-    return runStage5Regression(extractionResult, {
+    return regressWatchBeatPoints(extractionResult, {
       inlierThresholdMs: inlierThresholdOption > 0 ? inlierThresholdOption : undefined,
       clockUncertaintyPpm,
     });
@@ -546,8 +546,8 @@ export const WatchTimegrapherRegressionPanel: React.FC<WatchTimegrapherRegressio
             </span>
             <span aria-hidden="true">·</span>
             <span>
-              Gated OLS: {analysis.gatedOlsDriftSecPerDay >= 0 ? '+' : ''}
-              {analysis.gatedOlsDriftSecPerDay.toFixed(2)} s/d (Unfiltered: {analysis.unfilteredOlsDriftSecPerDay >= 0 ? '+' : ''}
+              Gated OLS: {analysis.driftSecPerDay >= 0 ? '+' : ''}
+              {analysis.driftSecPerDay.toFixed(2)} s/d (Unfiltered: {analysis.unfilteredOlsDriftSecPerDay >= 0 ? '+' : ''}
               {analysis.unfilteredOlsDriftSecPerDay.toFixed(2)} s/d)
             </span>
             <span aria-hidden="true">·</span>
