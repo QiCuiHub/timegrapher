@@ -1,7 +1,7 @@
 import kalmanFilterPkg from 'kalman-filter';
-import { bphToTickPeriodMs, sanitizeWatchBph } from '../watchBph';
-import * as consts from './consts';
-import { circularBinDistance, clamp, computeArrayMedian, computeMedianAndMadSigma, roundTo, wrapMod } from './sharedMath';
+import { bphToTickPeriodMs, sanitizeWatchBph } from '../../watchBph';
+import * as consts from '../consts';
+import { circularBinDistance, clamp, computeMedianAndMadSigma, roundTo, wrapMod } from '../sharedMath';
 import { StreamingSpectralWhitener } from './stage1SpectralWhitening';
 import {
   collapse2DWithWeights,
@@ -12,29 +12,27 @@ import {
   resolveTwoPeakPickerConfig,
 } from './stage2SubEpochFolding';
 import {
+  AdaptiveMicro2DAccumulator,
   H_ODD_PROJ,
-  computeCircularMedianBin,
   createBeatKalmanFilter,
   makeInitialKalmanCovariance,
   measureBeatInFoldedProfile,
-  pickMicroCrossParityOnsets,
   toZeroMeanUnitTemplate,
-} from './stage4BeatExtraction';
+} from './stage3BeatExtraction';
 import type {
   KalmanState,
   MicroOnsetFoldSnapshot,
-  MicroPassShift,
   PipelineStreamEvent,
   PipelineStreamListener,
   Stage2FoldEvent,
   Stage2RadonChunkEvaluation,
-  Stage4MicroEvent,
+  Stage3MicroEvent,
   StreamPipelineConfig,
   StreamedMacroBeat,
   StreamedUnfoldedBeat,
   TimegrapherPllState,
   TwoPeakPickerParams,
-} from './types';
+} from '../types';
 
 const { State } = kalmanFilterPkg;
 const round = Math.round;
@@ -50,29 +48,23 @@ interface ActiveTemplates {
   templateBootBeatPeriodSec: number;
 }
 
-interface SegmentLockedBlock {
-  blockIdx: number;
-  cStart: number;
-  cEnd: number;
-  kalmanPeriodSec: number;
-  beats: StreamedMacroBeat[];
-}
-
 interface SegmentMicroState {
   segmentId: number;
-  blocks: SegmentLockedBlock[];
-  completedPasses: MicroPassShift[];
-  activeTailPass: MicroPassShift | null;
+  passIndex: number;
+  hasFinalizedHighPass: boolean;
+  accumulator: AdaptiveMicro2DAccumulator | null;
 }
 
 /**
- * Unified, source-blind streaming DSP pipeline (Stages 1 -> 2 -> 4).
+ * Unified, source-blind streaming DSP pipeline (Stages 1 -> 2 -> 3).
  *
  * - Streams raw PCM chunks in via `pushPcm(samples)` (and `flush()` for finite clips).
  * - Streams discrete `PipelineStreamEvent` packets out (`stage1-meta`, `stage2-fold`,
- *   `stage4-block`, `stage4-micro`, `pipeline-reset`) identically whether audio originates
- *   from a live AudioWorklet microphone or a recorded clip played through `pushPcm + flush`.
- * - Completely blind to Stage 0 wall-clock scaling, Stage 5 regression, horizons, and UI state.
+ *   `stage3-block`, `stage3-micro`, `unfolded-cycle`, `pipeline-reset`) identically whether
+ *   audio originates from a live AudioWorklet microphone or a recorded clip via `pushPcm + flush`.
+ * - Runs Stage 3 Micro in repeating independent epochs (`passIndex = 0, 1, 2, ...`): once all 4
+ *   confidence gates pass (or the 30 s cap is reached), emits a finalized epoch data point and
+ *   resets the accumulator to capture the next independent Beat Error + Amplitude epoch.
  */
 export class TimegrapherStreamProcessor {
   public readonly sampleRate: number;
@@ -140,14 +132,14 @@ export class TimegrapherStreamProcessor {
         : undefined;
     this.pickerParams = resolveTwoPeakPickerConfig(config);
 
-    this.singleBeatMeasStdMs = config.singleBeatMeasStdMs ?? consts.DEFAULT_STAGE4_SINGLE_BEAT_MEAS_STD_MS;
-    this.processPhaseNoiseMsPerBeat = config.processPhaseNoiseMsPerBeat ?? consts.DEFAULT_STAGE4_PROCESS_PHASE_NOISE_MS_PER_BEAT;
+    this.singleBeatMeasStdMs = config.singleBeatMeasStdMs ?? consts.DEFAULT_STAGE3_SINGLE_BEAT_MEAS_STD_MS;
+    this.processPhaseNoiseMsPerBeat = config.processPhaseNoiseMsPerBeat ?? consts.DEFAULT_STAGE3_PROCESS_PHASE_NOISE_MS_PER_BEAT;
     this.processRateNoiseSPerDayPerBeat =
-      config.processRateNoiseSPerDayPerBeat ?? consts.DEFAULT_STAGE4_PROCESS_RATE_NOISE_S_PER_DAY_PER_BEAT;
-    this.processParityNoiseMsPerBeat = config.processParityNoiseMsPerBeat ?? consts.DEFAULT_STAGE4_PROCESS_PARITY_NOISE_MS_PER_BEAT;
-    this.initRateStdSPerDay = config.initRateStdSPerDay ?? consts.DEFAULT_STAGE4_INIT_RATE_STD_S_PER_DAY;
+      config.processRateNoiseSPerDayPerBeat ?? consts.DEFAULT_STAGE3_PROCESS_RATE_NOISE_S_PER_DAY_PER_BEAT;
+    this.processParityNoiseMsPerBeat = config.processParityNoiseMsPerBeat ?? consts.DEFAULT_STAGE3_PROCESS_PARITY_NOISE_MS_PER_BEAT;
+    this.initRateStdSPerDay = config.initRateStdSPerDay ?? consts.DEFAULT_STAGE3_INIT_RATE_STD_S_PER_DAY;
     this.gateSigma = config.innovationGateSigma ?? consts.DETECTION_GATE_SIGMA;
-    this.minMatchedFilterNcc = config.minMatchedFilterNcc ?? consts.DEFAULT_STAGE4_MIN_MATCHED_FILTER_NCC;
+    this.minMatchedFilterNcc = config.minMatchedFilterNcc ?? consts.DEFAULT_STAGE3_MIN_MATCHED_FILTER_NCC;
     this.enableMicroOnsetBeatError = config.enableMicroOnsetBeatError ?? true;
 
     this.initBphGeometry(this.bph, config.bootstrapBeats ?? consts.DEFAULT_RADON_BOOTSTRAP_BEATS);
@@ -179,8 +171,8 @@ export class TimegrapherStreamProcessor {
     this.numCycleBins = Math.max(consts.STAGE2_MIN_CYCLE_BINS, round(this.cyclePeriodSec * consts.DEFAULT_STAGE2_FOLD_RATE_HZ));
     this.binStepSec = this.cyclePeriodSec / this.numCycleBins;
     this.maxCorridorBins = Math.max(
-      consts.STAGE4_MIN_CORRIDOR_BINS,
-      floor((consts.DEFAULT_STAGE4_MAX_CORRIDOR_BEAT_FRACTION * this.nominalBeatIntervalSec) / this.binStepSec),
+      consts.STAGE3_MIN_CORRIDOR_BINS,
+      floor((consts.DEFAULT_STAGE3_MAX_CORRIDOR_BEAT_FRACTION * this.nominalBeatIntervalSec) / this.binStepSec),
     );
 
     this.bootstrapBeats = clamp(round(requestedBootstrapBeats), consts.STAGE2_MIN_BOOTSTRAP_BEATS, consts.STAGE2_MAX_BOOTSTRAP_BEATS);
@@ -257,7 +249,7 @@ export class TimegrapherStreamProcessor {
   }
 
   /**
-   * Resets Stages 1 -> 2 -> 4 back to t = 0 and emits `pipeline-reset` + fresh `stage1-meta`.
+   * Resets Stages 1 -> 2 -> 3 back to t = 0 and emits `pipeline-reset` + fresh `stage1-meta`.
    */
   public reset(reason: 'manual' | 'bph-change' = 'manual'): PipelineStreamEvent[] {
     const initialWarmupSec = Math.min(consts.STAGE1_LOCAL_NOISE_BLOCK_SEC, this.bootstrapCycles * this.cyclePeriodSec);
@@ -271,7 +263,7 @@ export class TimegrapherStreamProcessor {
   }
 
   /**
-   * Applies Stage 1 / Stage 2 / Stage 4 configuration updates seamlessly mid-stream.
+   * Applies Stage 1 / Stage 2 / Stage 3 configuration updates seamlessly mid-stream.
    * Changing `bph` resets tracking and emits `pipeline-reset`; all other parameter changes
    * apply immediately to subsequent frames and blocks without losing lock or history.
    */
@@ -344,6 +336,9 @@ export class TimegrapherStreamProcessor {
       const nextPass2D = this.whitener.getStage1Input().passband2D;
       if (this.frozenWienerEffWeights && (!nextPass2D || nextPass2D.numBins !== this.frozenWienerEffWeights.length)) {
         this.frozenWienerEffWeights = null;
+      }
+      if (this.segmentMicro?.accumulator && (!nextPass2D || nextPass2D.numBins !== this.segmentMicro.accumulator.numBins2D)) {
+        this.segmentMicro.accumulator = null;
       }
       emitted.push({ type: 'stage1-meta', meta: this.whitener.getMeta() });
     }
@@ -444,7 +439,7 @@ export class TimegrapherStreamProcessor {
   private isCycleRangeReady(cStart: number, cEnd: number, availDurationSec: number): boolean {
     const kCycles = Math.max(1, cEnd - cStart + 1);
     const driftGuardSec = 0.5 * kCycles * this.cyclePeriodSec * (consts.MAX_WATCH_DRIFT_S_PER_DAY / consts.SECONDS_PER_DAY);
-    const requiredSec = (cEnd + 1) * this.cyclePeriodSec + consts.DEFAULT_STAGE4_END_GUARD_SEC + driftGuardSec;
+    const requiredSec = (cEnd + 1) * this.cyclePeriodSec + consts.DEFAULT_STAGE3_END_GUARD_SEC + driftGuardSec;
     return availDurationSec >= requiredSec;
   }
 
@@ -456,7 +451,6 @@ export class TimegrapherStreamProcessor {
       this.nextCycleCursor = minAvailableCycle;
     }
 
-    // Safety guard against runaway iterations
     let safety = 0;
     const maxIters = 2048;
 
@@ -472,7 +466,6 @@ export class TimegrapherStreamProcessor {
             break;
           }
           const cEnd = Math.min(lastAvailableCycle, cEndTarget);
-          // Avoid tiny 1-cycle re-searches after earlier misses unless the entire clip is 1 cycle
           if (cEnd - cStart + 1 < 2 && this.radonCandidateAttempts > 0) {
             this.emitTrailingSearchingIfNeeded(lastAvailableCycle, s1Input.durationSec ?? availDurationSec, emitted);
             this.nextCycleCursor = lastAvailableCycle + 1;
@@ -500,7 +493,7 @@ export class TimegrapherStreamProcessor {
         const cEnd = Math.min(lastAvailableCycle, cEndTarget);
         const kCycles = cEnd - cStart + 1;
         const isPartialFlush = kCycles < Math.ceil(this.blockCycles * 0.5);
-        this.processLockedBlock(cStart, cEnd, isPartialFlush, minAvailableCycle, s1Input.durationSec ?? availDurationSec, folder, emitted);
+        this.processLockedBlock(cStart, cEnd, isPartialFlush, s1Input.durationSec ?? availDurationSec, folder, emitted);
         continue;
       }
 
@@ -508,7 +501,7 @@ export class TimegrapherStreamProcessor {
         break;
       }
 
-      this.processLockedBlock(cStart, cEndTarget, false, minAvailableCycle, availDurationSec, folder, emitted);
+      this.processLockedBlock(cStart, cEndTarget, false, availDurationSec, folder, emitted);
     }
 
     // Emit visual-only 0x unfolded per-cycle matched-filter beats for every completed 2*T0 cycle
@@ -538,7 +531,7 @@ export class TimegrapherStreamProcessor {
 
     while (this.nextUnfoldedCycle <= lastAvailableCycle) {
       const cyc = this.nextUnfoldedCycle;
-      if (!isFlushing && availDurationSec < (cyc + 1) * this.cyclePeriodSec + consts.DEFAULT_STAGE4_END_GUARD_SEC) {
+      if (!isFlushing && availDurationSec < (cyc + 1) * this.cyclePeriodSec + consts.DEFAULT_STAGE3_END_GUARD_SEC) {
         break;
       }
       this.emitUnfoldedCycle(cyc, folder, isFlushing ? totalDurationSec : availDurationSec, emitted);
@@ -567,10 +560,6 @@ export class TimegrapherStreamProcessor {
 
     const actCycleSec = consts.STAGE2_BEATS_PER_CYCLE * this.pll.kalmanPeriodSec;
 
-    // Independently pick the Even and Odd watch cycles whose predicted arrival lies inside THIS
-    // nominal cycle [cycleStartSec, cycleStartSec + 2*T0). Once cumulative drift wraps Even into
-    // the second half [T0, 2*T0), the Odd beat living in [0, T0) belongs to (evenWatchCycleIdx - 1),
-    // not evenWatchCycleIdx (whose Odd beat lies past maxBeatTimeSec in the next nominal cycle).
     const evenDeltaCycles = round((cycleCenterSec - this.pll.kalmanBaseTimeSec) / Math.max(consts.EPS_TIME_SEC, actCycleSec));
     const evenWatchCycleIdx = this.kalmanWatchCycleIdx + evenDeltaCycles;
     const predEvenSec = this.pll.kalmanBaseTimeSec + evenDeltaCycles * actCycleSec;
@@ -580,10 +569,10 @@ export class TimegrapherStreamProcessor {
     const oddWatchCycleIdx = this.kalmanWatchCycleIdx + oddDeltaCycles;
     const predOddSec = oddBaseSec + oddDeltaCycles * actCycleSec;
 
-    const minBeatTimeSec = consts.DEFAULT_STAGE4_MIN_BEAT_TIME_SEC;
-    const maxBeatTimeSec = maxAvailSec - consts.DEFAULT_STAGE4_END_GUARD_SEC;
-    const searchRadiusSec = consts.STAGE4_UNFOLDED_SEARCH_RADIUS_MS / consts.MS_PER_SEC;
-    const searchCorridorBins = Math.max(consts.STAGE4_MIN_CORRIDOR_BINS, Math.ceil(searchRadiusSec / this.binStepSec));
+    const minBeatTimeSec = consts.DEFAULT_STAGE3_MIN_BEAT_TIME_SEC;
+    const maxBeatTimeSec = maxAvailSec - consts.DEFAULT_STAGE3_END_GUARD_SEC;
+    const searchRadiusSec = consts.STAGE3_UNFOLDED_SEARCH_RADIUS_MS / consts.MS_PER_SEC;
+    const searchCorridorBins = Math.max(consts.STAGE3_MIN_CORRIDOR_BINS, Math.ceil(searchRadiusSec / this.binStepSec));
     const visualPredStdSec = searchRadiusSec / Math.max(1, this.gateSigma);
 
     const slots = [
@@ -617,7 +606,7 @@ export class TimegrapherStreamProcessor {
       });
 
       const withinRadius = Math.abs(meas.arrivalSec - slot.predSec) <= searchRadiusSec;
-      if (withinRadius && meas.ncc >= consts.STAGE4_UNFOLDED_MIN_NCC) {
+      if (withinRadius && meas.ncc >= consts.STAGE3_UNFOLDED_MIN_NCC) {
         beats.push({
           cycleIndex: cyc,
           segmentId: this.currentSegmentId,
@@ -653,7 +642,6 @@ export class TimegrapherStreamProcessor {
       return;
     }
 
-    // No candidate found in this chunk: emit searching Stage 2 profile & step forward by 50% overlap
     emitted.push({
       type: 'stage2-fold',
       fold: this.buildStage2FoldEventFromRadon(boot, isFlushing && cEnd - cStart + 1 < Math.ceil(this.bootstrapCycles * 0.5)),
@@ -673,7 +661,6 @@ export class TimegrapherStreamProcessor {
     availDurationSec: number,
     emitted: PipelineStreamEvent[],
   ): void {
-    // Fill any unemitted searching prefix (e.g., if sliding compaction advanced nextCycleCursor)
     if (cStart > this.lastTimelineEndCycle + 1) {
       const gapStart = this.lastTimelineEndCycle + 1;
       const gapEnd = cStart - 1;
@@ -685,9 +672,8 @@ export class TimegrapherStreamProcessor {
     const bootBeatPeriodSec = boot1DTemplates.templateBootBeatPeriodSec;
     const bootCycleMs = consts.STAGE2_BEATS_PER_CYCLE * bootBeatPeriodSec * consts.MS_PER_SEC;
 
-    // Learn & freeze exact MMSE Wiener weights on Block 0 (same centerCycle as Radon boot)
-    // and re-slice frozen 2D-Wiener templates so every locked 1x block sees a strictly constant
-    // linear spectral filter (preventing frequency-weight drift from biasing Stage 5 OLS rate).
+    // Learn & freeze exact MMSE Wiener weights on Block 0 and re-slice frozen 2D-Wiener templates
+    // so every locked 1x block sees a strictly constant linear spectral filter (unbiased Stage 4 OLS rate).
     let rawTemplates = boot1DTemplates;
     this.frozenWienerEffWeights = null;
     const bootFold2D = folder.foldCycleWindow2D({
@@ -706,11 +692,28 @@ export class TimegrapherStreamProcessor {
       );
       this.frozenWienerEffWeights = effWeights;
       const wienerProf = collapse2DWithWeights(bootFold2D.binProfiles, effWeights);
-      const { med: wMed } = computeMedianAndMadSigma(wienerProf);
+      const { med: wMed, sigma: wSigma } = computeMedianAndMadSigma(wienerProf);
       const master2D = Float64Array.from(wienerProf, (v) => Math.max(0, v - wMed));
+      const eval2D = evaluateTwoPeakConcentration(master2D, 0, Math.max(consts.EPS_NOISE_FLOOR, wSigma), bootCycleMs, {
+        ...this.pickerParams,
+        expectedBeatPeriodMs: bootBeatPeriodSec * consts.MS_PER_SEC,
+      });
+      const bootBinMs = bootCycleMs / Math.max(1, master2D.length);
+      const maxShiftMs =
+        Math.max(
+          Math.abs(circularBinDistance(eval2D.evenBinFloat, bootFoldInput.evenBinFloat, master2D.length)),
+          Math.abs(circularBinDistance(eval2D.oddBinFloat, bootFoldInput.oddBinFloat, master2D.length)),
+        ) * bootBinMs;
       rawTemplates = extractTemplatesDirectlyFromStage2Fold({
         ...bootFoldInput,
         masterFoldedProfile: master2D,
+        ...(eval2D.passed && maxShiftMs > 2.0
+          ? {
+              evenBinFloat: eval2D.evenBinFloat,
+              oddBinFloat: eval2D.oddBinFloat,
+              parityShiftSec: eval2D.parityShiftSec,
+            }
+          : {}),
       });
     }
 
@@ -725,9 +728,9 @@ export class TimegrapherStreamProcessor {
     }
     this.segmentMicro = {
       segmentId: this.currentSegmentId,
-      blocks: [],
-      completedPasses: [],
-      activeTailPass: null,
+      passIndex: 0,
+      hasFinalizedHighPass: false,
+      accumulator: null,
     };
 
     if (this.initialCandidateEndCycle < 0) {
@@ -755,13 +758,11 @@ export class TimegrapherStreamProcessor {
     this.hasFirstLockedStepInSegment = false;
     this.kalmanWatchCycleIdx = cStart;
 
-    // Emit the Radon bootstrap Stage 2 event immediately
     emitted.push({
       type: 'stage2-fold',
       fold: this.buildStage2FoldEventFromRadon(boot, false),
     });
 
-    // Position cursor on the newly acquired chunk so Case B evaluates and emits its first Even/Odd pair
     this.nextCycleCursor = cStart;
   }
 
@@ -769,7 +770,6 @@ export class TimegrapherStreamProcessor {
     cStart: number,
     cEnd: number,
     isPartialFlush: boolean,
-    minAvailableCycle: number,
     maxAvailSec: number,
     folder: ReturnType<typeof createStage2StreamingFolder>,
     emitted: PipelineStreamEvent[],
@@ -783,8 +783,6 @@ export class TimegrapherStreamProcessor {
     const bIdx = this.blockCounter++;
     const kCycles = Math.max(1, cEnd - cStart + 1);
     const cMid = 0.5 * (cStart + cEnd);
-    // Use an integer anchorCycle so centerTimeBase = anchorCycle * cyclePeriodSec is always an even
-    // multiple of T0, avoiding half-cycle parity shifts and cumulative drift lock-loss over long runs.
     const anchorCycle = round(cMid);
     const cycleStartSec = anchorCycle * this.cyclePeriodSec;
 
@@ -816,8 +814,6 @@ export class TimegrapherStreamProcessor {
       { frozenEffWeights: this.frozenWienerEffWeights },
     );
 
-    // If Stage 1 passband bin count changed mid-stream (`updateConfig`), seamlessly re-learn
-    // frozen Wiener weights on the first full 2D block under the new passband without dropping lock.
     if (
       foldRes.used2D &&
       foldRes.binProfiles.length > 0 &&
@@ -838,15 +834,13 @@ export class TimegrapherStreamProcessor {
       foldRes = { ...foldRes, profile, profMed: wMed, profSigma: wSigma, wienerWeights: effWeights };
     }
 
-    // Propagate all confirmed harmonics (both pre-fold stationary and post-fold drifting) so 0x
-    // single-cycle extraction cancels them at each cycle's exact instantaneous phase and height.
     this.latestCombHarmonics = [...foldRes.cancelledHarmonics];
     const foldedProf = foldRes.profile;
     const profMed = foldRes.profMed;
     const rBlock = this.singleBeatMeasVar / kCycles;
 
-    const minBeatTimeSec = consts.DEFAULT_STAGE4_MIN_BEAT_TIME_SEC;
-    const maxBeatTimeSec = maxAvailSec - consts.DEFAULT_STAGE4_END_GUARD_SEC;
+    const minBeatTimeSec = consts.DEFAULT_STAGE3_MIN_BEAT_TIME_SEC;
+    const maxBeatTimeSec = maxAvailSec - consts.DEFAULT_STAGE3_END_GUARD_SEC;
 
     const oddPrior = State.matMul({ state: this.kfState, matrix: H_ODD_PROJ });
     const paritySlots = [
@@ -880,7 +874,7 @@ export class TimegrapherStreamProcessor {
       });
       const crestSigma = meas.amplitude / Math.max(consts.EPS_NOISE_FLOOR, foldRes.profSigma);
       const detected =
-        this.hasEpochLock && inBounds && meas.ncc >= this.minMatchedFilterNcc && crestSigma >= consts.STAGE4_LOCKED_MIN_CREST_SIGMA;
+        this.hasEpochLock && inBounds && meas.ncc >= this.minMatchedFilterNcc && crestSigma >= consts.STAGE3_LOCKED_MIN_CREST_SIGMA;
       return { ...slot, inBounds, meas, detected, valid: false };
     });
 
@@ -945,7 +939,6 @@ export class TimegrapherStreamProcessor {
         this.hasEmittedAnyLockedBeat = true;
       }
 
-      // Emit live Stage 2 folded waveform for this M-beat Kalman-aligned block
       emitted.push({
         type: 'stage2-fold',
         fold: this.buildStage2FoldEventFromLockedBlock(cStart, cEnd, kCycles, blockFoldPeriodSec, foldRes, isPartialFlush),
@@ -953,7 +946,7 @@ export class TimegrapherStreamProcessor {
 
       this.lastTimelineEndCycle = Math.max(this.lastTimelineEndCycle, cEnd);
       emitted.push({
-        type: 'stage4-block',
+        type: 'stage3-block',
         block: {
           blockIdx: bIdx,
           cStart,
@@ -971,21 +964,39 @@ export class TimegrapherStreamProcessor {
 
       this.nextCycleCursor = cEnd + 1;
 
-      // Advance the 0x unfolded cursor past the newly acquired initial block without backfilling
-      // so 0x beats only emit forward at the live edge and remain strictly chunk-size invariant.
       if (this.pll.segmentLockedBlocks === 1 && this.nextUnfoldedCycle <= cEnd) {
         this.nextUnfoldedCycle = cEnd + 1;
       }
 
-      if (this.enableMicroOnsetBeatError && emittedBeats.length > 0 && this.segmentMicro) {
-        this.segmentMicro.blocks.push({
-          blockIdx: bIdx,
-          cStart,
-          cEnd,
-          kalmanPeriodSec: this.pll.kalmanPeriodSec,
-          beats: emittedBeats,
-        });
-        this.evaluateActiveSegmentMicro(false, minAvailableCycle, folder, emitted);
+      // Feed locked 2D block into repeating Stage 3 Micro epoch accumulator
+      if (this.enableMicroOnsetBeatError && this.segmentMicro && evenSlot.valid && oddSlot.valid) {
+        const blockProfiles2D = foldRes.used2D && foldRes.binProfiles.length > 0 ? foldRes.binProfiles : [foldRes.profile];
+        const accExisting = this.segmentMicro.accumulator;
+        const skipTrailingPartial = isPartialFlush && this.segmentMicro.hasFinalizedHighPass;
+        const canAcceptPartial =
+          !skipTrailingPartial &&
+          (!isPartialFlush || kCycles >= 2 || !accExisting || accExisting.blockCount < consts.STAGE3_MICRO_MIN_SPLIT_HALF_BLOCKS);
+        if (canAcceptPartial) {
+          const acc =
+            accExisting && accExisting.numBins2D === blockProfiles2D.length
+              ? accExisting
+              : new AdaptiveMicro2DAccumulator(blockProfiles2D.length, this.numCycleBins);
+          this.segmentMicro.accumulator = acc;
+          const evenBinFloat = wrapMod((evenSlot.meas.arrivalSec - cycleStartSec) / blockBinStepSec, this.numCycleBins);
+          const oddBinFloat = wrapMod((oddSlot.meas.arrivalSec - cycleStartSec) / blockBinStepSec, this.numCycleBins);
+          acc.pushBlock({
+            binProfiles: blockProfiles2D,
+            evenBinFloat,
+            oddBinFloat,
+            cycleCount: kCycles,
+            beatPeriodSec: blockFoldPeriodSec,
+            startCycle: cStart,
+            endCycle: cEnd,
+            startTimeSec: blockStartSec,
+            endTimeSec: blockEndSec,
+          });
+          this.evaluateActiveSegmentMicro(false, emitted);
+        }
       }
       return;
     }
@@ -995,7 +1006,7 @@ export class TimegrapherStreamProcessor {
 
     this.lastTimelineEndCycle = Math.max(this.lastTimelineEndCycle, cEnd);
     emitted.push({
-      type: 'stage4-block',
+      type: 'stage3-block',
       block: {
         blockIdx: bIdx,
         cStart,
@@ -1018,147 +1029,107 @@ export class TimegrapherStreamProcessor {
       this.pll.lockState = 'searching';
       this.hasEpochLock = false;
       this.frozenWienerEffWeights = null;
+      this.segmentMicro = null;
       this.pll.hasGlobalEpochLock = false;
     }
   }
 
-  private evaluateActiveSegmentMicro(
-    isFlushing: boolean,
-    minAvailableCycle: number,
-    folder: ReturnType<typeof createStage2StreamingFolder>,
-    emitted: PipelineStreamEvent[],
-  ): void {
+  private evaluateActiveSegmentMicro(isFlushing: boolean, emitted: PipelineStreamEvent[]): void {
     const seg = this.segmentMicro;
-    if (!seg || seg.blocks.length === 0) return;
+    const acc = seg?.accumulator;
+    if (!seg || !acc || acc.blockCount === 0) return;
 
-    const superStep = consts.STAGE4_MICRO_SUPERFOLD_BLOCKS;
-    const passIndex = seg.completedPasses.length;
-    const winBlocks = seg.blocks.slice(0, superStep);
-    if (winBlocks.length === 0) return;
+    const { onset, profileF, evenMacroBin, oddMacroBin, beatPeriodSec, cyclePeriodMs } = acc.evaluate();
+    const binStepSec = (consts.STAGE2_BEATS_PER_CYCLE * beatPeriodSec) / this.numCycleBins;
+    const binMs = cyclePeriodMs / this.numCycleBins;
 
-    const wStart = winBlocks[0].cStart;
-    const wEnd = winBlocks[winBlocks.length - 1].cEnd;
-    if (wStart < minAvailableCycle) return;
+    const reachedCap = acc.accumulatedDurationSec >= consts.STAGE3_MICRO_MAX_DURATION_SEC - consts.EPS_TIME_SEC;
+    const isPassComplete = onset.highConfidence || reachedCap;
+    const isFinal = isPassComplete || isFlushing;
+    const passIdx = seg.passIndex;
 
-    const winCycleCount = wEnd - wStart + 1;
-    const isFullPass = winBlocks.length >= superStep;
-    const minTailCycles = Math.max(1, Math.ceil(superStep * this.blockCycles * consts.STAGE4_MICRO_MIN_PARTIAL_BLOCK_RATIO));
+    // Pure Fallback Policy: only emit non-zero onset shift when all 4 confidence gates pass.
+    const deltaEvenSec = onset.highConfidence ? circularBinDistance(onset.evenOnsetBin, evenMacroBin, this.numCycleBins) * binStepSec : 0;
+    const deltaOddSec = onset.highConfidence ? circularBinDistance(onset.oddOnsetBin, oddMacroBin, this.numCycleBins) * binStepSec : 0;
 
-    // Skip short noisy trailing partial tails when at least one full 3x super-fold already completed
-    if (passIndex > 0 && !isFullPass && winCycleCount < minTailCycles) {
-      return;
-    }
-
-    const winBeats = winBlocks.flatMap((b) => b.beats);
-    const winEvens = winBeats.filter((b) => b.parity === 'even');
-    const winOdds = winBeats.filter((b) => b.parity === 'odd');
-    if (winEvens.length === 0 || winOdds.length === 0) return;
-
-    const wCenter = round(0.5 * (wStart + wEnd));
-    const winBeatPeriodSec = winBlocks[winBlocks.length - 1].kalmanPeriodSec;
-    const winCycleSec = consts.STAGE2_BEATS_PER_CYCLE * winBeatPeriodSec;
-    const winCycleMs = winCycleSec * consts.MS_PER_SEC;
-    const winBinStepSec = winCycleSec / this.numCycleBins;
-    const winBinMs = winCycleMs / this.numCycleBins;
-
-    const projectToWindowBin = (beat: StreamedMacroBeat): number =>
-      wrapMod(beat.nominalArrivalSec - wCenter * this.cyclePeriodSec, winCycleSec) / winBinStepSec;
-
-    const evenMacroBin = computeCircularMedianBin(winEvens.map(projectToWindowBin), this.numCycleBins);
-    const oddMacroBin = computeCircularMedianBin(winOdds.map(projectToWindowBin), this.numCycleBins);
-
-    const superFold = folder.foldCycleWindow({
-      startCycle: wStart,
-      endCycle: wEnd,
-      centerCycle: wCenter,
-      beatPeriodSec: winBeatPeriodSec,
-      numCycleBins: this.numCycleBins,
-    });
-
-    const onset = pickMicroCrossParityOnsets(
-      superFold.profile,
-      evenMacroBin,
-      oddMacroBin,
-      winCycleMs,
-      winBeatPeriodSec * consts.MS_PER_SEC,
-    );
-    if (!onset.valid) return;
-
-    const deltaEvenSec = circularBinDistance(onset.evenOnsetBin, evenMacroBin, this.numCycleBins) * winBinStepSec;
-    const deltaOddSec = circularBinDistance(onset.oddOnsetBin, oddMacroBin, this.numCycleBins) * winBinStepSec;
-    const highConfidence = onset.xcorrSimilarity >= consts.STAGE4_MICRO_MIN_XCORR_SIMILARITY;
-    const passParityBins = circularBinDistance(onset.oddOnsetBin, onset.evenOnsetBin + 0.5 * this.numCycleBins, this.numCycleBins);
-    const passBeatErrorMs = roundTo(Math.abs(passParityBins) * winBinMs, 3);
+    const evenSpanMs = roundTo(onset.evenSpanMs, 2);
+    const oddSpanMs = roundTo(onset.oddSpanMs, 2);
 
     const snapshot: MicroOnsetFoldSnapshot = {
       segmentId: seg.segmentId,
-      startCycle: wStart,
-      endCycle: wEnd,
-      cycleCount: winCycleCount,
-      cyclePeriodMs: roundTo(winCycleMs, 3),
-      beatPeriodMs: roundTo(winBeatPeriodSec * consts.MS_PER_SEC, 4),
-      profile: Float64Array.from(superFold.profile, (v) => Math.max(0, v - onset.bgMed)),
+      passIndex: passIdx,
+      startCycle: acc.startCycle,
+      endCycle: acc.endCycle,
+      startTimeSec: roundTo(acc.startTimeSec, 4),
+      endTimeSec: roundTo(acc.endTimeSec, 4),
+      cycleCount: acc.cycleCount,
+      cyclePeriodMs: roundTo(cyclePeriodMs, 3),
+      beatPeriodMs: roundTo(beatPeriodSec * consts.MS_PER_SEC, 4),
+      profile: Float64Array.from(profileF, (v) => Math.max(0, v - onset.bgMed)),
       baselineSigma: roundTo(onset.bgSigma, 6),
-      evenMacroPhaseMs: roundTo(evenMacroBin * winBinMs, 3),
-      oddMacroPhaseMs: roundTo(oddMacroBin * winBinMs, 3),
-      evenOnsetPhaseMs: roundTo(onset.evenOnsetBin * winBinMs, 3),
-      oddOnsetPhaseMs: roundTo(onset.oddOnsetBin * winBinMs, 3),
-      evenBurstSpanMs: roundTo(onset.evenSpanMs, 2),
-      oddBurstSpanMs: roundTo(onset.oddSpanMs, 2),
-      xcorrSimilarity: roundTo(onset.xcorrSimilarity, 4),
-      beatErrorMs: passBeatErrorMs,
-      highConfidence,
-    };
-
-    const passShift: MicroPassShift = {
-      deltaEvenSec,
-      deltaOddSec,
-      evenSpanMs: onset.evenSpanMs,
-      oddSpanMs: onset.oddSpanMs,
+      evenMacroPhaseMs: roundTo(evenMacroBin * binMs, 3),
+      oddMacroPhaseMs: roundTo(oddMacroBin * binMs, 3),
+      evenOnsetPhaseMs: roundTo(onset.evenOnsetBin * binMs, 3),
+      oddOnsetPhaseMs: roundTo(onset.oddOnsetBin * binMs, 3),
+      evenBurstSpanMs: evenSpanMs,
+      oddBurstSpanMs: oddSpanMs,
+      evenLiftTimeMs: onset.evenLiftTimeMs,
+      oddLiftTimeMs: onset.oddLiftTimeMs,
+      evenClicks: onset.evenClicks,
+      oddClicks: onset.oddClicks,
+      evenClicksA: onset.evenClicksA,
+      evenClicksB: onset.evenClicksB,
+      oddClicksA: onset.oddClicksA,
+      oddClicksB: onset.oddClicksB,
       xcorrSimilarity: onset.xcorrSimilarity,
-      highConfidence,
+      beatErrorMs: onset.beatErrorMs,
+      highConfidence: onset.highConfidence,
+      accumulatedBlocks: acc.blockCount,
+      accumulatedDurationSec: roundTo(acc.accumulatedDurationSec, 2),
+      isConverged: isPassComplete,
+      isFinal,
+      fallbackToCentroid: onset.fallbackToCentroid,
+      gates: onset.gates,
     };
 
-    if (isFullPass) {
-      seg.completedPasses.push(passShift);
-      seg.activeTailPass = null;
-      // Drop blocks consumed by the finalized 3x pass to keep O(1) memory across hours
-      seg.blocks.splice(0, superStep);
-    } else {
-      seg.activeTailPass = passShift;
-    }
-
-    const allPasses = seg.activeTailPass ? [...seg.completedPasses, seg.activeTailPass] : seg.completedPasses;
-    const highConfPasses = allPasses.filter((p) => p.highConfidence);
-    const chosenPasses = highConfPasses.length > 0 ? highConfPasses : allPasses;
-
-    const segDeltaEvenSec = computeArrayMedian(Float64Array.from(chosenPasses, (p) => p.deltaEvenSec));
-    const segDeltaOddSec = computeArrayMedian(Float64Array.from(chosenPasses, (p) => p.deltaOddSec));
-
-    const microEvent: Stage4MicroEvent = {
+    const microEvent: Stage3MicroEvent = {
       segmentId: seg.segmentId,
-      passIndex,
-      isFinal: isFullPass || isFlushing,
+      passIndex: passIdx,
+      isFinal,
       snapshot,
       segmentShift: {
-        deltaEvenSec: segDeltaEvenSec,
-        deltaOddSec: segDeltaOddSec,
+        deltaEvenSec,
+        deltaOddSec,
       },
       segmentSummary: {
-        highConfidence: highConfPasses.length > 0,
-        xcorrSimilarity: roundTo(computeArrayMedian(Float64Array.from(chosenPasses, (p) => p.xcorrSimilarity)), 4),
-        evenBurstSpanMs: roundTo(computeArrayMedian(Float64Array.from(chosenPasses, (p) => p.evenSpanMs)), 2),
-        oddBurstSpanMs: roundTo(computeArrayMedian(Float64Array.from(chosenPasses, (p) => p.oddSpanMs)), 2),
+        highConfidence: onset.highConfidence,
+        xcorrSimilarity: onset.xcorrSimilarity,
+        evenBurstSpanMs: evenSpanMs,
+        oddBurstSpanMs: oddSpanMs,
+        fallbackToCentroid: onset.fallbackToCentroid,
+        gates: onset.gates,
       },
     };
 
-    emitted.push({ type: 'stage4-micro', micro: microEvent });
+    emitted.push({ type: 'stage3-micro', micro: microEvent });
+
+    // Repeating Micro-epoch reset: once all 4 gates pass (or 30 s cap reached), immediately advance
+    // passIndex and start a fresh independent epoch on the next locked block.
+    if (isPassComplete) {
+      if (onset.highConfidence) {
+        seg.hasFinalizedHighPass = true;
+      }
+      seg.passIndex++;
+      seg.accumulator = null;
+    }
   }
 
   private finalizeMicroOnFlush(emitted: PipelineStreamEvent[]): void {
-    if (!this.enableMicroOnsetBeatError || !this.segmentMicro || this.segmentMicro.blocks.length === 0) return;
-    const { folder, minAvailableCycle } = this.makeStage2Folder();
-    this.evaluateActiveSegmentMicro(true, minAvailableCycle, folder, emitted);
+    if (!this.enableMicroOnsetBeatError || !this.segmentMicro) return;
+    if (!this.segmentMicro.accumulator || this.segmentMicro.accumulator.blockCount === 0) return;
+    // Do not finalize an incomplete trailing pass when this segment already has converged HIGH epochs
+    if (this.segmentMicro.hasFinalizedHighPass) return;
+    this.evaluateActiveSegmentMicro(true, emitted);
   }
 
   private emitSearchingBlock(cStart: number, cEnd: number, endTimeSec: number, emitted: PipelineStreamEvent[]): void {
@@ -1166,7 +1137,7 @@ export class TimegrapherStreamProcessor {
     const bIdx = this.blockCounter++;
     this.lastTimelineEndCycle = Math.max(this.lastTimelineEndCycle, cEnd);
     emitted.push({
-      type: 'stage4-block',
+      type: 'stage3-block',
       block: {
         blockIdx: bIdx,
         cStart,

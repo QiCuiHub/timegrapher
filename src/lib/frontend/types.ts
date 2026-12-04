@@ -7,8 +7,10 @@ import type {
 } from '../dsp_pipeline/main';
 
 // ============================================================================
-// STAGE 5: CONSENSUS-GATED PARITY-COUPLED OLS TIMEGRAPHER REGRESSION TYPES
+// STAGE 4: CONSENSUS-GATED PARITY-COUPLED OLS TIMEGRAPHER REGRESSION TYPES
 // ============================================================================
+
+export type BeatErrorUncertaintyBasis = 'micro-cfd' | 'macro-centroid';
 
 export interface RawBeatTimestamp {
   beatIndex: number;
@@ -49,6 +51,10 @@ export interface WatchTimegrapherRegressionOptions {
   seed?: number;
   /** Optional 1-sigma sample-clock drift uncertainty (ppm) propagated in quadrature into confidence95SecPerDay */
   clockUncertaintyPpm?: number | null;
+  /** Optional Beat Error uncertainty basis override ('micro-cfd' vs 'macro-centroid') when passing raw beat points */
+  beatErrorBasis?: BeatErrorUncertaintyBasis;
+  /** Optional empirical multi-epoch / split-half Beat Error spread (ms) propagated in quadrature */
+  beatErrorEpochSpreadMs?: number;
 }
 
 export interface WatchTimegrapherRegressionResult {
@@ -59,6 +65,16 @@ export interface WatchTimegrapherRegressionResult {
   evenInterceptMs: number;
   oddInterceptMs: number;
   beatErrorMs: number;
+  /** Combined Beat Error uncertainty (+/- ms): quadrature sum of 2.5 ms STFT floor, multi-epoch spread, and OLS intercept CI */
+  beatErrorUncertaintyMs: number;
+  /** Irreducible 2.5 ms STFT uncertainty floor component for Beat Error (+/- ms) */
+  beatErrorStftFloorMs: number;
+  /** Stage 4 OLS within-segment parity-intercept 95% CI (+/- ms) */
+  beatErrorOlsCi95Ms: number;
+  /** Empirical multi-epoch (or split-half) Beat Error spread from Stage 3 Micro (+/- ms) */
+  beatErrorEpochSpreadMs: number;
+  /** Indicates whether Beat Error uses Stage 3 Micro CFD-35 onset lock or Macro Centroid fallback */
+  beatErrorBasis: BeatErrorUncertaintyBasis;
   inlierThresholdMs: number;
   inlierCount: number;
   outlierCount: number;
@@ -102,7 +118,7 @@ export interface ParityPointSample {
 
 export type PipelineMode = 'buffer' | 'live-running' | 'live-frozen';
 
-export type MetricWindowOption = 10 | 30 | 60 | 120 | 'last-lock';
+export type MetricWindowOption = 10 | 30 | 60 | 120 | 240 | 'last-lock';
 export type VisualWindowOption = 10 | 30 | 60 | 120;
 
 export interface LiveTelemetrySummary {
@@ -115,16 +131,22 @@ export interface LiveTelemetrySummary {
   sampleRate: number;
 }
 
+/** Per-segment Micro onset shift currently applied to collated beat arrivals (calibrated seconds) */
+export interface SegmentOnsetShift {
+  evenSec: number;
+  oddSec: number;
+}
+
 export interface CollatedPipelineSnapshot {
   stage1: Stage1StreamMeta;
   stage2: SubEpochFoldingResult;
-  stage4: WatchBeatPointExtractionResult;
+  stage3: WatchBeatPointExtractionResult;
   clock: ResolvedBufferSampleClock;
-  /** Visual-only 0x unfolded per-cycle matched-filter beat points (projected into Stage 4/5 frame; excluded from OLS) */
+  /** Visual-only 0x unfolded per-cycle matched-filter beat points (projected into Stage 3/4 frame; excluded from OLS) */
   unfoldedBeats: WatchBeatDataPoint[];
-  /** Left X-axis bound (sec) for Stage 4/5 plot (0 for Full Session / Buffer) */
+  /** Left X-axis bound (sec) for Stage 3/4 plot (0 for Full Session / Buffer) */
   windowStartSec: number;
-  /** Right X-axis bound (sec) for Stage 4/5 plot */
+  /** Right X-axis bound (sec) for Stage 3/4 plot */
   windowEndSec: number;
   /** Total calibrated elapsed duration (sec) since stream t = 0 */
   elapsedSec: number;
@@ -136,4 +158,9 @@ export interface CollatedPipelineSnapshot {
   latestLockSegmentId: number | null;
   /** Calibrated duration (sec) of the most recent contiguous locked segment */
   lastLockDurationSec: number;
+  /**
+   * Per-segment Micro onset shifts (calibrated sec) baked into every `arrivalTimeSec` above.
+   * Consumers that freeze beats on arrival (e.g. the sweep waterfall) use them to recover shift-free arrivals.
+   */
+  segmentOnsetShifts: ReadonlyMap<number, SegmentOnsetShift>;
 }

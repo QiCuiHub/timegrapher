@@ -1,4 +1,4 @@
-import type { SampleClockCalibrationConfig } from './types';
+import type { SampleClockCalibrationConfig, WitschiTestMode } from './types';
 
 // ============================================================================
 // 1. PRIMARY PHYSICAL & DETECTION PRIMITIVES (THE MAIN KNOBS)
@@ -19,16 +19,41 @@ export const DEFAULT_STAGE2_MAX_BEAT_ERROR_MS = 10.0;
 /** Upper interference frequency ceiling (Hz) for comb cancellation (covers 48/50/60 Hz) */
 export const MAX_COMB_INTERFERENCE_HZ = 72;
 
-// -- Envelope Resolution, Passband & Integration Window --
+// -- Witschi Escapement Test Mode & Lift Angle Primitives --
+/** Default Witschi escapement test mode ('standard' = Swiss lever) */
+export const DEFAULT_WITSCHI_TEST_MODE: WitschiTestMode = 'standard';
+/** Default Swiss lever escapement lift angle (degrees) */
+export const DEFAULT_LIFT_ANGLE_DEG = 52.0;
+/** Default Omega Co-Axial (Special 1) escapement lift angle (degrees) */
+export const SPECIAL1_COAXIAL_LIFT_ANGLE_DEG = 38.0;
+/** Default Audemars Piguet / Direct-Impulse (Special 2) lift angle (degrees) */
+export const SPECIAL2_AP_LIFT_ANGLE_DEG = 52.0;
+/** Minimum configurable Witschi lift angle (degrees) */
+export const MIN_LIFT_ANGLE_DEG = 10.0;
+/** Maximum configurable Witschi lift angle (degrees) */
+export const MAX_LIFT_ANGLE_DEG = 90.0;
+/** Quick-pick horological lift angle presets (degrees) */
+export const COMMON_LIFT_ANGLE_PRESETS_DEG = [38, 49, 50, 51, 52, 53, 54, 55] as const;
+/** Minimum physically plausible balance amplitude readout (degrees) */
+export const MIN_PLAUSIBLE_AMPLITUDE_DEG = 100;
+/** Maximum physically plausible balance amplitude readout (degrees) */
+export const MAX_PLAUSIBLE_AMPLITUDE_DEG = 360;
+
+/** Default lift angle per Witschi test mode (degrees) */
+export function getDefaultLiftAngleForTestMode(mode: WitschiTestMode): number {
+  return mode === 'special1' ? SPECIAL1_COAXIAL_LIFT_ANGLE_DEG : DEFAULT_LIFT_ANGLE_DEG;
+}
+
+// -- Envelope Resolution, Passband & Integration Window (Hard-Locked 2.5 ms STFT) --
 /** Default lower passband cutoff for soft spectral whitening (Hz) */
 export const DEFAULT_STAGE1_FMIN_HZ = 4000;
 /** Default upper passband cutoff for soft spectral whitening (Hz) */
 export const DEFAULT_STAGE1_FMAX_HZ = 16000;
 /** Default soft-whitening noise floor regularization multiplier gamma */
 export const DEFAULT_WHITENING_GAMMA = 3.0;
-/** Default STFT analysis Hann window duration (ms) */
+/** Hard-locked STFT analysis Hann window duration (ms) */
 export const DEFAULT_STAGE1_WINDOW_DURATION_MS = 2.5;
-/** Native Stage 1 STFT frame rate and Stage 2-4 cycle-folding rate (Hz; 0.5 ms/bin) */
+/** Native Stage 1 STFT frame rate and Stage 2-3 cycle-folding rate (Hz; 0.5 ms/bin) */
 export const DEFAULT_STAGE2_FOLD_RATE_HZ = 2000;
 /** Default Radon bootstrap & cycle-window fold length in beats (20 beats = 10 cycles of 2*T0) */
 export const DEFAULT_RADON_BOOTSTRAP_BEATS = 20;
@@ -85,9 +110,20 @@ export const EPS_VARIANCE = 1e-24;
 // 3. DERIVED PIPELINE PARAMETERS (COMPUTED FROM SECTION 1 PRIMITIVES)
 // ============================================================================
 
-// -- Derived Time & Resolution Scales --
+// -- Derived Time, Resolution & Locked 2.5 ms STFT Uncertainty Floors --
 /** Envelope frame hop resolution (ms/bin) derived from fold rate (0.5 ms at 2,000 Hz) */
 export const ENVELOPE_HOP_MS = MS_PER_SEC / DEFAULT_STAGE2_FOLD_RATE_HZ;
+/** Irreducible 2-edge RMS quantization floor for CFD-35 Beat Error on the 0.50 ms STFT grid: hop / sqrt(6) ~= 0.204 ms */
+export const STFT_BEAT_ERROR_CFD_FLOOR_MS = ENVELOPE_HOP_MS / Math.sqrt(6);
+/** Irreducible window-blur floor for Beat Error when falling back to Macro Centroid: W / 2 = 1.25 ms */
+export const STFT_BEAT_ERROR_CENTROID_FLOOR_MS = 0.5 * DEFAULT_STAGE1_WINDOW_DURATION_MS;
+/** Analytical RMS temporal width of the locked 2.5 ms Hann STFT window: W * sqrt(1/12 - 1/(2*pi^2)) ~= 0.452 ms */
+export const STFT_HANN_RMS_WIDTH_MS = DEFAULT_STAGE1_WINDOW_DURATION_MS * Math.sqrt(1 / 12 - 1 / (2 * Math.PI * Math.PI));
+/** Analytical RMS temporal width of Stage 3's [0.2, 0.6, 0.2] 3-tap smoother: sqrt(0.4) * hop ~= 0.316 ms */
+export const STFT_THREE_TAP_SMOOTH_RMS_MS = Math.sqrt(0.4) * ENVELOPE_HOP_MS;
+/** Irreducible 1-sigma kernel lift-time uncertainty floor of the locked 2.5 ms STFT + 3-tap smoother (~0.551 ms) */
+export const STFT_AMPLITUDE_TIME_FLOOR_MS = Math.hypot(STFT_HANN_RMS_WIDTH_MS, STFT_THREE_TAP_SMOOTH_RMS_MS);
+
 /** Fallback 2*T0 cycle period in ms derived from DEFAULT_WATCH_BPH */
 export const DEFAULT_STAGE2_FALLBACK_CYCLE_PERIOD_MS = (STAGE2_BEATS_PER_CYCLE * SECONDS_PER_HOUR * MS_PER_SEC) / DEFAULT_WATCH_BPH;
 /** Fallback single-beat Tick period in ms derived from DEFAULT_WATCH_BPH */
@@ -103,15 +139,15 @@ export const STAGE2_TEMPLATE_MIN_LAG_MS = -0.875 * TICK_BURST_WIDTH_MS;
 /** Trailing-edge lag offset (ms) when slicing Stage 2 matched-filter templates (+0.875x burst = +14 ms) */
 export const STAGE2_TEMPLATE_MAX_LAG_MS = 0.875 * TICK_BURST_WIDTH_MS;
 /** Leading buffer edge guard (sec) excluding beats too close to t = 0 (0.25x burst = 4 ms) */
-export const DEFAULT_STAGE4_MIN_BEAT_TIME_SEC = (0.25 * TICK_BURST_WIDTH_MS) / MS_PER_SEC;
+export const DEFAULT_STAGE3_MIN_BEAT_TIME_SEC = (0.25 * TICK_BURST_WIDTH_MS) / MS_PER_SEC;
 /** Trailing buffer edge guard (sec) excluding truncated beats near end-of-clip (1x burst = 16 ms) */
-export const DEFAULT_STAGE4_END_GUARD_SEC = TICK_BURST_WIDTH_MS / MS_PER_SEC;
+export const DEFAULT_STAGE3_END_GUARD_SEC = TICK_BURST_WIDTH_MS / MS_PER_SEC;
 /** Quiet inter-beat background exclusion half-width around Macro centers (1.25x burst = 20 ms) */
-export const STAGE4_MICRO_BG_MASK_MS = 1.25 * TICK_BURST_WIDTH_MS;
-/** Half-width (ms) of Tick/Tock saturated-presence cross-correlation window (1.125x burst = 18 ms) */
-export const STAGE4_MICRO_XCORR_HALF_WINDOW_MS = 1.125 * TICK_BURST_WIDTH_MS;
-/** Maximum Beat Error search lag (ms) for Tick/Tock saturated-presence cross-correlation */
-export const STAGE4_MICRO_XCORR_MAX_LAG_MS = DEFAULT_STAGE2_MAX_BEAT_ERROR_MS;
+export const STAGE3_MICRO_BG_MASK_MS = 1.25 * TICK_BURST_WIDTH_MS;
+/** Half-width (ms) of Tick/Tock Micro corridor window (1.125x burst = 18 ms) */
+export const STAGE3_MICRO_XCORR_HALF_WINDOW_MS = 1.125 * TICK_BURST_WIDTH_MS;
+/** Maximum Beat Error search lag (ms) for Stage 3 Micro */
+export const STAGE3_MICRO_XCORR_MAX_LAG_MS = DEFAULT_STAGE2_MAX_BEAT_ERROR_MS;
 
 // -- Derived from ENVELOPE_HOP_MS (0.5 ms) & STFT Window (2.5 ms) --
 /** Local Rayleigh noise-floor block span (2.5 s, paired with 1.25 s 50%-overlapped causal updates) */
@@ -119,17 +155,17 @@ export const STAGE1_LOCAL_NOISE_BLOCK_SEC = 2.5;
 /** Coarse Radon velocity grid step smear across window (0.65 bins = 0.325 ms) */
 export const STAGE2_RADON_COARSE_STEP_MS = 0.65 * ENVELOPE_HOP_MS;
 /** Default single-beat arrival measurement noise std before block folding (0.8 bins = 0.40 ms) */
-export const DEFAULT_STAGE4_SINGLE_BEAT_MEAS_STD_MS = 0.8 * ENVELOPE_HOP_MS;
+export const DEFAULT_STAGE3_SINGLE_BEAT_MEAS_STD_MS = 0.8 * ENVELOPE_HOP_MS;
 /** Initial Kalman prior phase uncertainty std on t_even from Stage 2 fold (2 bins = 1.0 ms) */
-export const DEFAULT_STAGE4_INIT_PHASE_STD_SEC = (2.0 * ENVELOPE_HOP_MS) / MS_PER_SEC;
+export const DEFAULT_STAGE3_INIT_PHASE_STD_SEC = (2.0 * ENVELOPE_HOP_MS) / MS_PER_SEC;
 /** Initial Kalman prior parity-offset uncertainty std from Stage 2 fold (1.6 bins = 0.8 ms) */
-export const DEFAULT_STAGE4_INIT_PARITY_STD_SEC = (1.6 * ENVELOPE_HOP_MS) / MS_PER_SEC;
+export const DEFAULT_STAGE3_INIT_PARITY_STD_SEC = (1.6 * ENVELOPE_HOP_MS) / MS_PER_SEC;
 
 // -- Derived from MAX_WATCH_DRIFT_S_PER_DAY (400 s/day) --
-/** Maximum Radon drift velocity sweep bound in ms/s (+/-400 s/day ≈ +/-4.63 ms/s) */
+/** Maximum Radon drift velocity sweep bound in ms/s (+/-400 s/day ~= +/-4.63 ms/s) */
 export const STAGE2_RADON_MAX_DRIFT_MS_PER_SEC = MAX_WATCH_DRIFT_S_PER_DAY / MS_PER_SEC_TO_SEC_PER_DAY;
-/** Prior initial drift-rate std (s/day) for Stage 4 Kalman filter (10% of max capture range = 40 s/day) */
-export const DEFAULT_STAGE4_INIT_RATE_STD_S_PER_DAY = 0.1 * MAX_WATCH_DRIFT_S_PER_DAY;
+/** Prior initial drift-rate std (s/day) for Stage 3 Kalman filter (10% of max capture range = 40 s/day) */
+export const DEFAULT_STAGE3_INIT_RATE_STD_S_PER_DAY = 0.1 * MAX_WATCH_DRIFT_S_PER_DAY;
 
 // -- Derived from MAX_COMB_INTERFERENCE_HZ (72 Hz) --
 /** Aggressive upper interference frequency ceiling (Hz) covering 100/120 Hz rectified harmonics */
@@ -244,55 +280,79 @@ export const STAGE2_WIENER_BEAT_CORRIDOR_MS = 14.0;
 /** Quiet inter-beat exclusion half-width (ms) for computing per-bin noise floor in MMSE Wiener weights */
 export const STAGE2_WIENER_BG_EXCLUSION_MS = 24.0;
 
-// -- Stage 4: Kalman / PLL Process Noises, Lock Gates & Guard Internals --
+// -- Stage 3: Kalman / PLL Process Noises, Lock Gates, Micro Epochs & Amplitude Heuristics --
 /** Minimum folded profile bin and template tap count required to evaluate circular NCC */
-export const STAGE4_MIN_NCC_BINS = 8;
+export const STAGE3_MIN_NCC_BINS = 8;
 /** Default random-walk phase process noise std per beat (ms) */
-export const DEFAULT_STAGE4_PROCESS_PHASE_NOISE_MS_PER_BEAT = 0.03;
+export const DEFAULT_STAGE3_PROCESS_PHASE_NOISE_MS_PER_BEAT = 0.03;
 /** Default random-walk rate process noise std per sqrt(beat) (s/day) */
-export const DEFAULT_STAGE4_PROCESS_RATE_NOISE_S_PER_DAY_PER_BEAT = 1.5;
+export const DEFAULT_STAGE3_PROCESS_RATE_NOISE_S_PER_DAY_PER_BEAT = 1.5;
 /** Default random-walk parity-offset process noise std per beat (ms) */
-export const DEFAULT_STAGE4_PROCESS_PARITY_NOISE_MS_PER_BEAT = 0.002;
+export const DEFAULT_STAGE3_PROCESS_PARITY_NOISE_MS_PER_BEAT = 0.002;
 /** Default minimum matched-filter normalized cross-correlation required for beat lock */
-export const DEFAULT_STAGE4_MIN_MATCHED_FILTER_NCC = 0.6;
+export const DEFAULT_STAGE3_MIN_MATCHED_FILTER_NCC = 0.6;
 /** Lower clamp on matched-filter search corridor half-width (bins) */
-export const STAGE4_MIN_CORRIDOR_BINS = 4;
+export const STAGE3_MIN_CORRIDOR_BINS = 4;
 /** Maximum matched-filter corridor half-width as a fraction of one nominal beat interval */
-export const DEFAULT_STAGE4_MAX_CORRIDOR_BEAT_FRACTION = 0.4;
-/** Number of contiguous locked 1x blocks accumulated per Stage 4 Micro super-fold window */
-export const STAGE4_MICRO_SUPERFOLD_BLOCKS = 3;
-/** Soft-saturation noise scale (in MAD sigma) for Tick/Tock sub-event presence & onset gate */
-export const STAGE4_MICRO_SATURATION_SIGMA = 4.5;
-/** Per-corridor relative amplitude floor for soft-saturated presence (prevents flat boxcar aliasing at high SNR) */
-export const STAGE4_MICRO_SATURATION_REL_FLOOR = 0.12;
-/** Minimum normalized Tick-vs-Tock saturated-presence similarity required for high-confidence Beat Error */
-export const STAGE4_MICRO_MIN_XCORR_SIMILARITY = 0.35;
-/** Relative corridor prominence floor (5% of corridor max) rejecting faint pre-unlocking rubbing */
-export const STAGE4_MICRO_REL_PROMINENCE_FLOOR = 0.05;
-/** Maximum Even vs. Odd burst-span discrepancy (ms) before preferring the longer-span stone as unlocking anchor */
-export const STAGE4_MICRO_MAX_BURST_SPAN_DIFF_MS = 2.0;
-/** Minimum fraction of a full 3x super-fold required for a trailing partial tail when full passes already exist */
-export const STAGE4_MICRO_MIN_PARTIAL_BLOCK_RATIO = 0.5;
-/**
- * Visual-only minimum circular Pearson NCC required for 0x unfolded single-cycle beat detection.
- * Set to 0.45 (raised from 0.35) so scale-invariant NCC rejects noisy single-cycle clutter or
- * residual comb spikes when the watch tick itself is weak.
- */
-export const STAGE4_UNFOLDED_MIN_NCC = 0.45;
-/**
- * Visual-only half-width clamp (ms) for 0x unfolded single-cycle matched-filter search around
- * Kalman prediction. Kept at +/-3.0 ms (6 ms span, narrower than an 8.33 ms 120 Hz comb period)
- * so drifting 0x detections do not stay glued to off-beat comb teeth across long transits.
- */
-export const STAGE4_UNFOLDED_SEARCH_RADIUS_MS = 3.0;
+export const DEFAULT_STAGE3_MAX_CORRIDOR_BEAT_FRACTION = 0.4;
+/** Hard adaptive Micro accumulation horizon cap per epoch (sec) */
+export const STAGE3_MICRO_MAX_DURATION_SEC = 30.0;
+/** Minimum locked 1x blocks required before split-half A/B gates can evaluate */
+export const STAGE3_MICRO_MIN_SPLIT_HALF_BLOCKS = 2;
+/** Leading-edge peak detection Z-score threshold on full fold (~Sidak alpha=1e-3 over 25 cells) */
+export const STAGE3_MICRO_PEAK_Z_DET = 4.5;
+/** Minimum topographic peak prominence in sigma for CFD peak detection */
+export const STAGE3_MICRO_PEAK_PROMINENCE_Z = 2.5;
+/** Adjacent-valley Z ceiling allowing separation of closely spaced clicks */
+export const STAGE3_MICRO_PEAK_VALLEY_Z = 1.5;
+/** Minimum inter-peak spacing (ms) for independent escapement click detection */
+export const STAGE3_MICRO_MIN_PEAK_SPACING_MS = 1.5;
+/** Constant-fraction discriminator level on locally linearized click rising edges */
+export const STAGE3_MICRO_CFD_FRACTION = 0.35;
+/** Gate 1: Maximum split-half Beat Error discrepancy |BE_A - BE_B| (ms) */
+export const STAGE3_MICRO_GATE1_MAX_BE_DIFF_MS = 0.25;
+/** Gate 1: Minimum split-half corridor log-amplitude Pearson correlation */
+export const STAGE3_MICRO_GATE1_MIN_LOG_CORR = 0.9;
+/** Gate 2: Leading start of pre-onset null test window before P1 CFD (ms) */
+export const STAGE3_MICRO_GATE2_PRE_START_MS = 10.0;
+/** Gate 2: Trailing end of pre-onset null test window before P1 CFD (ms) */
+export const STAGE3_MICRO_GATE2_PRE_END_MS = 2.5;
+/** Gate 2: Maximum split-half coincident pre-onset Z = max min(Z_A, Z_B) */
+export const STAGE3_MICRO_GATE2_MAX_COINC_Z = 2.2;
+/** Gate 2: Maximum split-half cross-product pre-onset Z = sum(Z_A * Z_B) / sqrt(M * 2.5) */
+export const STAGE3_MICRO_GATE2_MAX_CROSS_Z = 2.5;
+/** Gate 3: Minimum independent clicks required on each parity */
+export const STAGE3_MICRO_GATE3_MIN_PEAKS = 2;
+/** Gate 3: Minimum max peak Z-score required on a 2-click parity (rules out buried -20 dB P1) */
+export const STAGE3_MICRO_GATE3_TWO_PEAK_MIN_MAX_Z = 50.0;
+/** Gate 4: Maximum quiet inter-beat background Z-score (rejects uncancelled combs/clutter) */
+export const STAGE3_MICRO_GATE4_MAX_BG_Z = 4.0;
+/** Swiss lever 4-click banking-rejection drop amplitude plausibility lower bound (deg) */
+export const STANDARD_FOUR_CLICK_DROP_MIN_AMP_DEG = 120;
+/** Swiss lever 4-click banking-rejection drop amplitude plausibility upper bound (deg) */
+export const STANDARD_FOUR_CLICK_DROP_MAX_AMP_DEG = 345;
+/** Minimum separation between 3rd (drop) and 4th (banking/rebound) clicks in Standard mode (ms) */
+export const STANDARD_FOUR_CLICK_BANKING_MIN_GAP_MS = 1.5;
+/** Maximum separation between 3rd (drop) and 4th (banking/rebound) clicks in Standard mode (ms) */
+export const STANDARD_FOUR_CLICK_BANKING_MAX_GAP_MS = 4.5;
+/** Maximum Tick/Tock lift-time divergence (ms) before Special 2 prefers the impulse-bearing parity */
+export const SPECIAL2_PARITY_AGREEMENT_MAX_DIFF_MS = 1.5;
 
 /**
- * Minimum matched-corridor crest Z-score (amplitude / profSigma) required for a locked 1x Macro beat.
- * Necessary with unbiased `-cMed` 2D comb subtraction: when a watch is removed while a strong comb
- * keeps running, zero-mean comb residuals can occasionally pass scale-invariant NCC alone, so a
- * 3.5 sigma crest gate guarantees prompt lock drop to `searching`.
+ * Visual-only minimum circular Pearson NCC required for 0x unfolded single-cycle beat detection.
+ * Set to 0.45 so scale-invariant NCC rejects noisy single-cycle clutter or residual comb spikes.
  */
-export const STAGE4_LOCKED_MIN_CREST_SIGMA = DETECTION_GATE_SIGMA;
+export const STAGE3_UNFOLDED_MIN_NCC = 0.45;
+/**
+ * Visual-only half-width clamp (ms) for 0x unfolded single-cycle matched-filter search around
+ * Kalman prediction (+/-3.0 ms, narrower than an 8.33 ms 120 Hz comb period).
+ */
+export const STAGE3_UNFOLDED_SEARCH_RADIUS_MS = 3.0;
+/**
+ * Minimum matched-corridor crest Z-score (amplitude / profSigma) required for a locked 1x Macro beat.
+ * Guarantees prompt lock drop to `searching` when a watch is removed under a strong running comb.
+ */
+export const STAGE3_LOCKED_MIN_CREST_SIGMA = DETECTION_GATE_SIGMA;
 
 // -- Unified Streaming Pipeline Internals --
 /** Sliding Stage 1 2,000 Hz frameEnvelope retention horizon (sec) keeping long-run memory flat (< 1 MB) */

@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Activity, Mic, Pause, Play, Radio, RotateCcw } from 'lucide-react';
 import { connectLiveMicrophone, LiveMicrophoneMonitor } from '../lib/recordRtcBridge';
-import { COMMON_WATCH_BPH_PRESETS, sanitizeWatchBph } from '../lib/watchBph';
+import { COMMON_WATCH_BPH_PRESETS, MAX_WATCH_BPH, MIN_WATCH_BPH, isPresetWatchBph, sanitizeWatchBph } from '../lib/watchBph';
 import {
+  COMMON_LIFT_ANGLE_PRESETS_DEG,
+  DEFAULT_LIFT_ANGLE_DEG,
   DEFAULT_RADON_BOOTSTRAP_BEATS,
   DEFAULT_SAMPLE_CLOCK_CALIBRATION_CONFIG,
   DEFAULT_STAGE1_FMAX_HZ,
@@ -10,14 +12,20 @@ import {
   DEFAULT_STAGE2_COMB_CANCELLATION_ENABLED,
   DEFAULT_STAGE2_COMB_MARGIN_SIGMA,
   DEFAULT_WHITENING_GAMMA,
+  DEFAULT_WITSCHI_TEST_MODE,
+  MAX_LIFT_ANGLE_DEG,
+  MIN_LIFT_ANGLE_DEG,
   SampleClockCalibrationConfig,
   SampleClockCalibrationSnapshot,
   SampleClockCalibrator,
   StampedBufferClock,
   StreamPipelineConfig,
   TimegrapherStreamProcessor,
+  WitschiTestMode,
   deriveCombMaxHarmonic,
+  getDefaultLiftAngleForTestMode,
   resolveBufferSampleClock,
+  sanitizeLiftAngleDeg,
 } from '../lib/dsp_pipeline/main';
 import {
   LIVE_TELEMETRY_INTERVAL_MS,
@@ -35,8 +43,15 @@ export function TimegrapherPage() {
   const [isRunning, setIsRunning] = useState<boolean>(false);
   const [hasStartedCapture, setHasStartedCapture] = useState<boolean>(false);
   const [watchBph, setWatchBph] = useState<number>(21600);
+  const [isCustomBphMode, setIsCustomBphMode] = useState<boolean>(false);
+  const [customBphInput, setCustomBphInput] = useState<string>('21600');
 
-  // Strictly decoupled visual window (10/30/60/120s) vs metric calculation window (10/30/60/120s / last-lock)
+  // Witschi Chronoscope Test Mode (Standard / Special 1 Co-Axial / Special 2 AP) & Lift Angle
+  const [testMode, setTestMode] = useState<WitschiTestMode>(DEFAULT_WITSCHI_TEST_MODE);
+  const [liftAngleDeg, setLiftAngleDeg] = useState<number>(DEFAULT_LIFT_ANGLE_DEG);
+  const [hasCustomLiftAngle, setHasCustomLiftAngle] = useState<boolean>(false);
+
+  // Strictly decoupled visual window (10/30/60/120s) vs metric calculation window (10/30/60/120/240s / last-lock)
   const [visualWindowSec, setVisualWindowSec] = useState<VisualWindowOption>(30);
   const [metricWindow, setMetricWindow] = useState<MetricWindowOption>('last-lock');
 
@@ -71,6 +86,39 @@ export function TimegrapherPage() {
   }, [isRunning]);
 
   const activeBph = sanitizeWatchBph(watchBph) || 21600;
+  const activeLiftAngleDeg = sanitizeLiftAngleDeg(liftAngleDeg, testMode);
+
+  const handleChangeTestMode = useCallback(
+    (nextMode: WitschiTestMode) => {
+      setTestMode(nextMode);
+      if (!hasCustomLiftAngle) {
+        setLiftAngleDeg(getDefaultLiftAngleForTestMode(nextMode));
+      }
+    },
+    [hasCustomLiftAngle],
+  );
+
+  const handleChangeLiftAngle = useCallback(
+    (nextAngle: number) => {
+      const sanitized = sanitizeLiftAngleDeg(nextAngle, testMode);
+      setLiftAngleDeg(sanitized);
+      setHasCustomLiftAngle(Math.abs(sanitized - getDefaultLiftAngleForTestMode(testMode)) > 1e-6);
+    },
+    [testMode],
+  );
+
+  const commitCustomBph = useCallback(() => {
+    const parsed = sanitizeWatchBph(Number(customBphInput));
+    if (parsed > 0) {
+      setWatchBph(parsed);
+      setCustomBphInput(String(parsed));
+      if (isPresetWatchBph(parsed)) {
+        setIsCustomBphMode(false);
+      }
+    } else {
+      setCustomBphInput(String(activeBph));
+    }
+  }, [customBphInput, activeBph]);
 
   const streamConfig = useMemo<StreamPipelineConfig>(() => {
     const cyclePeriodMs = (2 * 3600000) / activeBph;
@@ -214,7 +262,6 @@ export function TimegrapherPage() {
     [stopPcmFeed, initProcessorAndCollator, streamConfig, ingestIncomingPcm],
   );
 
-  // Attempt automatic microphone connection on mount (starts PAUSED while Stage 0 calibration warms up)
   useEffect(() => {
     let cancelled = false;
     connectLiveMicrophone()
@@ -230,7 +277,7 @@ export function TimegrapherPage() {
         attachCalibratorToMonitor(monitor);
       })
       .catch(() => {
-        // Remain cleanly in standby until the user clicks Connect Microphone
+        // Remain cleanly in standby until the user clicks Start Mic
       });
 
     return () => {
@@ -301,24 +348,26 @@ export function TimegrapherPage() {
   }, [clockConfig.compensationMode]);
 
   // 1) VISUAL-ONLY PROJECTION: retains up to 130s of raw arrivals for the stationary sweep buffer
-  //    (switching visualWindowSec only changes the hardware sweep width W without re-projecting or affecting metrics)
   const visualSnapshot = useMemo(() => {
     return collatorRef.current!.project({
       resolvedClock,
       windowMode: 'rolling',
       horizonSec: 130,
+      testMode,
+      liftAngleDeg: activeLiftAngleDeg,
       fallbackConfig: streamConfig,
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [resolvedClock, streamConfig, liveRevision]);
+  }, [resolvedClock, streamConfig, testMode, activeLiftAngleDeg, liveRevision]);
 
-  // 2) METRIC-ONLY PROJECTION: depends strictly on metricWindow (10 / 30 / 60 / 120s / 'last-lock')
-  //    Changing visualWindowSec NEVER triggers or alters this computation!
+  // 2) METRIC-ONLY PROJECTION: depends on metricWindow, testMode, and liftAngleDeg (never visualWindowSec)
   const metricSnapshot = useMemo(() => {
     if (metricWindow === 'last-lock') {
       return collatorRef.current!.project({
         resolvedClock,
         windowMode: 'last-lock',
+        testMode,
+        liftAngleDeg: activeLiftAngleDeg,
         fallbackConfig: streamConfig,
       });
     }
@@ -327,19 +376,20 @@ export function TimegrapherPage() {
       windowMode: 'rolling',
       horizonSec: metricWindow,
       anchorToLatestBeat: true,
+      testMode,
+      liftAngleDeg: activeLiftAngleDeg,
       fallbackConfig: streamConfig,
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [resolvedClock, metricWindow, streamConfig, liveRevision]);
+  }, [resolvedClock, metricWindow, testMode, activeLiftAngleDeg, streamConfig, liveRevision]);
 
-  // 3) STAGE 5 OLS REGRESSION ON METRIC SNAPSHOT ONLY
+  // 3) STAGE 4 OLS REGRESSION ON METRIC SNAPSHOT ONLY
   const metricRegression = useMemo(() => {
-    return regressWatchBeatPoints(metricSnapshot.stage4, {
+    return regressWatchBeatPoints(metricSnapshot.stage3, {
       clockUncertaintyPpm: resolvedClock.uncertaintyPpm,
     });
-  }, [metricSnapshot.stage4, resolvedClock.uncertaintyPpm]);
+  }, [metricSnapshot.stage3, resolvedClock.uncertaintyPpm]);
 
-  // Determine statistical readiness of Rate, Uncertainty (95% CI), and Beat Error
   const metricValidity = useMemo(() => {
     const inliers = metricRegression.beats.filter((b) => b.isInlier);
     const bySeg = new Map<number, { evenTimes: number[]; oddTimes: number[] }>();
@@ -377,7 +427,7 @@ export function TimegrapherPage() {
     return { hasValidRate, hasValidUncertainty, hasValidBeatError };
   }, [metricRegression.beats]);
 
-  const rawLockState = metricSnapshot.stage4.pllState.lockState;
+  const rawLockState = metricSnapshot.stage3.pllState.lockState;
   const isCurrentlyLocked = hasStartedCapture && rawLockState === 'locked';
   const resolvedLockState: 'standby' | 'paused' | 'searching' | 'locked' | 'paused-locked' | 'paused-searching' = !isMicConnected
     ? 'standby'
@@ -405,20 +455,17 @@ export function TimegrapherPage() {
   return (
     <div className="min-h-screen lg:h-screen flex flex-col bg-[#070B14] text-slate-100 selection:bg-teal-500/25 selection:text-teal-200">
       {/* Top Horological Instrument Header */}
-      <header className="flex flex-wrap items-center justify-between gap-4 px-5 py-3.5 bg-[#0B101D] border-b border-slate-800/90">
+      <header className="flex flex-wrap items-center justify-between gap-3 px-5 py-3 bg-[#0B101D] border-b border-slate-800/90">
         {/* Brand Wordmark & Mic Device */}
         <div className="flex items-center gap-3">
           <div className="w-8 h-8 rounded-lg bg-teal-500/15 border border-teal-500/35 flex items-center justify-center">
             <Activity className="w-4 h-4 text-teal-400" />
           </div>
-          <div className="flex items-baseline gap-2.5">
-            <span className="text-lg font-bold tracking-tight text-slate-100">SignalBook</span>
-            <span className="text-[11px] font-mono uppercase tracking-[0.14em] text-slate-400">Timegrapher</span>
-          </div>
+          <span className="text-lg font-bold tracking-tight text-slate-100">Timegrapher</span>
 
           {isMicConnected && micDeviceLabel && (
             <span
-              className="hidden xl:inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-mono text-slate-400 bg-slate-900/80 border border-slate-800 rounded-md max-w-[260px] truncate"
+              className="hidden 2xl:inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-mono text-slate-400 bg-slate-900/80 border border-slate-800 rounded-md max-w-[240px] truncate"
               title={micDeviceLabel}
             >
               <Mic className="w-3 h-3 text-teal-400 shrink-0" />
@@ -427,32 +474,113 @@ export function TimegrapherPage() {
           )}
         </div>
 
-        {/* Prominent Primary Instrument Controls: BPH Selector, Pause/Resume, Reset */}
-        <div className="flex flex-wrap items-center gap-3">
-          {/* Prominent Watch Beat Frequency (BPH) Dropdown */}
-          <label className="inline-flex items-center gap-2.5 h-10 px-3.5 bg-[#11192B] hover:bg-[#152036] border border-slate-600/90 hover:border-slate-500 rounded-lg text-sm font-mono text-slate-200 transition-colors cursor-pointer shadow-xs">
+        {/* Witschi Instrument Controls: BPH, Test Mode, Lift Angle, Start/Pause, Reset */}
+        <div className="flex flex-wrap items-center gap-2.5">
+          {/* Manual Watch Beat Frequency (BPH) Selector + Custom BPH */}
+          <div className="inline-flex items-center gap-2 h-10 px-3 bg-[#11192B] hover:bg-[#152036] border border-slate-600/90 hover:border-slate-500 rounded-lg text-sm font-mono text-slate-200 transition-colors shadow-xs">
             <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">BPH</span>
             <select
               aria-label="Watch Beat Rate BPH"
               data-testid="polished-bph-select"
-              value={String(activeBph)}
-              onChange={(e) => setWatchBph(Number(e.target.value))}
-              className="bg-transparent pr-1 text-sm sm:text-base font-semibold text-white focus:outline-none cursor-pointer tabular-nums"
+              value={isCustomBphMode || !isPresetWatchBph(activeBph) ? 'custom' : String(activeBph)}
+              onChange={(e) => {
+                if (e.target.value === 'custom') {
+                  setIsCustomBphMode(true);
+                  setCustomBphInput(String(activeBph));
+                } else {
+                  setIsCustomBphMode(false);
+                  const next = Number(e.target.value);
+                  setWatchBph(next);
+                  setCustomBphInput(String(next));
+                }
+              }}
+              className="bg-transparent pr-1 text-sm font-semibold text-white focus:outline-none cursor-pointer tabular-nums"
             >
               {COMMON_WATCH_BPH_PRESETS.map((preset) => (
                 <option key={preset} value={String(preset)} className="bg-[#0D121F] text-slate-100">
                   {preset.toLocaleString()}
                 </option>
               ))}
+              <option value="custom" className="bg-[#0D121F] text-sky-300">
+                Custom…
+              </option>
+            </select>
+            {(isCustomBphMode || !isPresetWatchBph(activeBph)) && (
+              <input
+                type="number"
+                aria-label="Custom Watch Beat Rate BPH"
+                data-testid="polished-custom-bph-input"
+                min={MIN_WATCH_BPH}
+                max={MAX_WATCH_BPH}
+                step={600}
+                value={customBphInput}
+                onChange={(e) => setCustomBphInput(e.target.value)}
+                onBlur={commitCustomBph}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') commitCustomBph();
+                }}
+                className="w-20 px-1.5 py-0.5 text-xs font-mono font-semibold text-white bg-[#070B14] border border-slate-600 rounded focus:outline-none focus:border-teal-400 tabular-nums"
+              />
+            )}
+          </div>
+
+          {/* Witschi Escapement Test Mode Selector (Standard / Special 1 / Special 2) */}
+          <label className="inline-flex items-center gap-2 h-10 px-3 bg-[#11192B] hover:bg-[#152036] border border-slate-600/90 hover:border-slate-500 rounded-lg text-sm font-mono text-slate-200 transition-colors cursor-pointer shadow-xs">
+            <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">Mode</span>
+            <select
+              aria-label="Witschi Escapement Test Mode"
+              data-testid="polished-test-mode-select"
+              value={testMode}
+              onChange={(e) => handleChangeTestMode(e.target.value as WitschiTestMode)}
+              className="bg-transparent pr-1 text-sm font-semibold text-white focus:outline-none cursor-pointer"
+            >
+              <option value="standard" className="bg-[#0D121F] text-slate-100">
+                Standard (Lever)
+              </option>
+              <option value="special1" className="bg-[#0D121F] text-slate-100">
+                Special 1 (Co-Axial)
+              </option>
+              <option value="special2" className="bg-[#0D121F] text-slate-100">
+                Special 2 (AP)
+              </option>
             </select>
           </label>
 
-          {/* Prominent Start / Pause / Resume Button */}
+          {/* Witschi Lift Angle Control (10.0° - 90.0°, 0.1° step, instant reactive update) */}
+          <label
+            className="inline-flex items-center gap-1.5 h-10 px-3 bg-[#11192B] hover:bg-[#152036] border border-slate-600/90 hover:border-slate-500 rounded-lg text-sm font-mono text-slate-200 transition-colors shadow-xs"
+            title="Escapement lift angle (10.0°–90.0°). Updates Amplitude immediately without resetting lock."
+          >
+            <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">Lift</span>
+            <input
+              type="number"
+              list="witschi-lift-angle-presets"
+              aria-label="Escapement Lift Angle Degrees"
+              data-testid="polished-lift-angle-input"
+              min={MIN_LIFT_ANGLE_DEG}
+              max={MAX_LIFT_ANGLE_DEG}
+              step={0.5}
+              value={activeLiftAngleDeg}
+              onChange={(e) => {
+                const v = Number(e.target.value);
+                if (Number.isFinite(v)) handleChangeLiftAngle(v);
+              }}
+              className="w-14 bg-transparent text-right text-sm font-semibold text-white focus:outline-none tabular-nums"
+            />
+            <span className="text-xs text-slate-400">°</span>
+            <datalist id="witschi-lift-angle-presets">
+              {COMMON_LIFT_ANGLE_PRESETS_DEG.map((ang) => (
+                <option key={ang} value={ang} />
+              ))}
+            </datalist>
+          </label>
+
+          {/* Start / Pause / Resume Button */}
           <button
             type="button"
             onClick={handleToggleRunPause}
             data-testid="polished-run-pause-btn"
-            className={`inline-flex items-center justify-center gap-2 h-10 min-w-[126px] px-5 text-sm font-semibold rounded-lg transition-all cursor-pointer whitespace-nowrap ${
+            className={`inline-flex items-center justify-center gap-2 h-10 min-w-[116px] px-4 text-sm font-semibold rounded-lg transition-all cursor-pointer whitespace-nowrap ${
               isRunning
                 ? 'bg-amber-400 hover:bg-amber-300 text-slate-950 shadow-[0_0_18px_rgba(251,191,36,0.25)]'
                 : 'bg-teal-400 hover:bg-teal-300 text-slate-950 shadow-[0_0_18px_rgba(45,212,191,0.28)]'
@@ -471,14 +599,14 @@ export function TimegrapherPage() {
             )}
           </button>
 
-          {/* Prominent Reset Button */}
+          {/* Reset Button */}
           <button
             type="button"
             onClick={handleResetSession}
             disabled={!hasStartedCapture}
             data-testid="polished-reset-btn"
             title="Clear session beats and restart from t = 0s"
-            className="inline-flex items-center justify-center gap-2 h-10 px-4 text-sm font-semibold font-mono text-slate-100 bg-[#151F33] hover:bg-[#1E2B45] border border-slate-600 hover:border-slate-400 rounded-lg transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed shadow-xs"
+            className="inline-flex items-center justify-center gap-1.5 h-10 px-3.5 text-sm font-semibold font-mono text-slate-100 bg-[#151F33] hover:bg-[#1E2B45] border border-slate-600 hover:border-slate-400 rounded-lg transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed shadow-xs"
           >
             <RotateCcw className="w-4 h-4" />
             <span>Reset</span>
@@ -504,9 +632,13 @@ export function TimegrapherPage() {
           </div>
         )}
 
-        {/* Horological Status & Metrics Bar (Lock/Searching, Calibration + Drift, Window, Beat Rate ± CI, Beat Error) */}
+        {/* Horological Status & Metrics Bar (Rate ± CI, Amplitude ± STFT Floor, Beat Error ± STFT Floor) */}
         <HorologicalMetricsBar
           regression={metricRegression}
+          amplitude={metricSnapshot.stage3.amplitude}
+          testMode={testMode}
+          liftAngleDeg={activeLiftAngleDeg}
+          convergedEpochCount={metricSnapshot.stage3.microConvergedEpochCount}
           metricWindow={metricWindow}
           onChangeMetricWindow={setMetricWindow}
           hasValidRate={isCurrentlyLocked && metricValidity.hasValidRate}
@@ -514,7 +646,7 @@ export function TimegrapherPage() {
           hasValidBeatError={isCurrentlyLocked && metricValidity.hasValidBeatError}
           lockState={resolvedLockState}
           lastLockDurationSec={metricSnapshot.lastLockDurationSec}
-          meanMatchCorr={metricSnapshot.stage4.meanMatchedFilterCorr}
+          meanMatchCorr={metricSnapshot.stage3.meanMatchedFilterCorr}
           calibratorSnapshot={calibratorSnapshot}
           resolvedClock={resolvedClock}
           onToggleCalibration={handleToggleCalibration}
@@ -532,8 +664,9 @@ export function TimegrapherPage() {
 
           <div className="border-t border-slate-800/90 flex-1 min-h-0 flex flex-col">
             <TimegrapherWaterfall
-              foldedBeats={visualSnapshot.stage4.points}
+              foldedBeats={visualSnapshot.stage3.points}
               unfoldedBeats={visualSnapshot.unfoldedBeats}
+              segmentOnsetShifts={visualSnapshot.segmentOnsetShifts}
               visualWindowSec={visualWindowSec}
               onChangeVisualWindow={setVisualWindowSec}
               elapsedSec={calibratedElapsedSec}

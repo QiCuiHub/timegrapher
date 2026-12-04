@@ -2,8 +2,23 @@ import { useCallback, useEffect, useState } from 'react';
 import { TimegrapherPage } from './pages/TimegrapherPage';
 import { DebugWorkbench } from './pages/DebugWorkbench';
 
+const BASE_PATH = import.meta.env.BASE_URL.replace(/\/+$/, '');
+
+function stripBase(pathname: string): string {
+  if (BASE_PATH && (pathname === BASE_PATH || pathname.startsWith(`${BASE_PATH}/`))) {
+    return pathname.slice(BASE_PATH.length) || '/';
+  }
+  return pathname;
+}
+
+function withBase(route: string): string {
+  const normalized = route.startsWith('/') ? route : `/${route}`;
+  return `${BASE_PATH}${normalized}`;
+}
+
 function isDebugRoute(pathname: string): boolean {
-  return pathname === '/debug' || pathname.startsWith('/debug/');
+  const route = stripBase(pathname);
+  return route === '/debug' || route.startsWith('/debug/');
 }
 
 export default function App() {
@@ -18,9 +33,10 @@ export default function App() {
   }, []);
 
   const handleNavigate = useCallback((nextPath: string) => {
-    if (window.location.pathname !== nextPath) {
-      window.history.pushState({}, '', nextPath);
-      setPathname(nextPath);
+    const fullPath = withBase(nextPath);
+    if (window.location.pathname !== fullPath) {
+      window.history.pushState({}, '', fullPath);
+      setPathname(fullPath);
     }
   }, []);
 

@@ -35,7 +35,7 @@ export const WatchTimegrapherRegressionPanel: React.FC<WatchTimegrapherRegressio
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
-  // Stage 5: Pure linear regression on the extracted beat data points from Stage 4
+  // Stage 4: Pure linear regression on the extracted beat data points from Stage 3
   const analysis = useMemo(() => {
     return regressWatchBeatPoints(extractionResult, {
       inlierThresholdMs: inlierThresholdOption > 0 ? inlierThresholdOption : undefined,
@@ -390,10 +390,14 @@ export const WatchTimegrapherRegressionPanel: React.FC<WatchTimegrapherRegressio
 
   const driftSign = analysis.driftSecPerDay >= 0 ? '+' : '';
   const ppmSign = analysis.driftPpm >= 0 ? '+' : '';
+  const isPllLockedBadge =
+    pipelineMode === 'buffer' ? extractionResult.lockedBeatCount > 0 : extractionResult.pllState.lockState === 'locked';
+
+  const amp = extractionResult.amplitude;
 
   return (
     <section
-      aria-label="Stage 4/5: Beat Extraction, Lock Timeline and OLS Timegrapher Regression Module"
+      aria-label="Stage 3/4: Beat Extraction, Lock Timeline and OLS Timegrapher Regression Module"
       data-testid="watch-timegrapher-regression-module"
       className="bg-white border border-slate-200 rounded-md overflow-hidden"
     >
@@ -403,7 +407,7 @@ export const WatchTimegrapherRegressionPanel: React.FC<WatchTimegrapherRegressio
           <div className="flex items-center gap-1.5">
             <Activity className="w-4 h-4 text-teal-700" />
             <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-800">
-              Stage 4/5: Beat Extraction, Lock Timeline &amp; OLS Timegrapher
+              Stage 3/4: Beat Extraction, Lock Timeline &amp; OLS Timegrapher
             </h2>
           </div>
 
@@ -421,10 +425,28 @@ export const WatchTimegrapherRegressionPanel: React.FC<WatchTimegrapherRegressio
           </span>
 
           <span
-            data-testid="timegrapher-beat-error-readout"
+            data-testid="timegrapher-amplitude-readout"
+            title={amp.reason}
             className="text-xs font-mono text-slate-700 bg-white border border-slate-200 px-2 py-0.5 rounded tabular-nums"
           >
-            Beat Error: <strong className="text-amber-700">{analysis.beatErrorMs.toFixed(2)} ms</strong>
+            Amp:{' '}
+            {amp.status === 'valid' && amp.amplitudeDeg !== null ? (
+              <>
+                <strong className="text-cyan-700">{Math.round(amp.amplitudeDeg)}°</strong>{' '}
+                <span className="text-slate-500">±{Math.round(amp.uncertaintyDeg ?? 0)}°</span>
+              </>
+            ) : (
+              <strong className="text-slate-400">---°</strong>
+            )}
+          </span>
+
+          <span
+            data-testid="timegrapher-beat-error-readout"
+            title={`STFT floor ±${analysis.beatErrorStftFloorMs.toFixed(2)} ms · epoch ±${analysis.beatErrorEpochSpreadMs.toFixed(2)} ms · OLS ±${analysis.beatErrorOlsCi95Ms.toFixed(2)} ms (${analysis.beatErrorBasis})`}
+            className="text-xs font-mono text-slate-700 bg-white border border-slate-200 px-2 py-0.5 rounded tabular-nums"
+          >
+            Beat Error: <strong className="text-amber-700">{analysis.beatErrorMs.toFixed(2)} ms</strong>{' '}
+            <span className="text-slate-500">±{analysis.beatErrorUncertaintyMs.toFixed(2)}</span>
           </span>
 
           <span data-testid="timegrapher-inliers-readout" className="text-xs font-mono text-slate-600 tabular-nums">
@@ -446,14 +468,12 @@ export const WatchTimegrapherRegressionPanel: React.FC<WatchTimegrapherRegressio
           <span
             data-testid="beat-extraction-lock-readout"
             className={`text-xs font-mono px-2 py-0.5 rounded border tabular-nums ${
-              extractionResult.lockedBeatCount > 0
-                ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
-                : 'bg-rose-50 border-rose-200 text-rose-900'
+              isPllLockedBadge ? 'bg-emerald-50 border-emerald-200 text-emerald-900' : 'bg-rose-50 border-rose-200 text-rose-900'
             }`}
           >
             PLL:{' '}
-            <strong className={extractionResult.lockedBeatCount > 0 ? 'text-emerald-700' : 'text-rose-700'}>
-              {extractionResult.lockedBeatCount > 0
+            <strong className={isPllLockedBadge ? 'text-emerald-700' : 'text-rose-700'}>
+              {isPllLockedBadge
                 ? `LOCKED (${Math.round(extractionResult.lockRatio * 100)}% · ${extractionResult.stage2ClosedLoopFoldCount} folds)`
                 : 'SEARCHING'}
             </strong>
@@ -466,7 +486,7 @@ export const WatchTimegrapherRegressionPanel: React.FC<WatchTimegrapherRegressio
             <label className="inline-flex items-center gap-1.5 text-xs text-slate-600 font-mono">
               <span>Live Window</span>
               <select
-                aria-label="Stage 4/5 Live Regression Window"
+                aria-label="Stage 3/4 Live Regression Window"
                 data-testid="timegrapher-live-horizon-select"
                 value={String(liveHorizonSec)}
                 onChange={(e) => onChangeLiveHorizon(Number(e.target.value))}
@@ -496,7 +516,7 @@ export const WatchTimegrapherRegressionPanel: React.FC<WatchTimegrapherRegressio
 
           <button
             type="button"
-            data-testid="stage5-toggle-unfolded-btn"
+            data-testid="stage4-toggle-unfolded-btn"
             onClick={() => setShowUnfoldedPoints((prev) => !prev)}
             className={`inline-flex items-center gap-1 px-2 py-1 text-xs font-mono rounded border transition-colors cursor-pointer ${
               showUnfoldedPoints

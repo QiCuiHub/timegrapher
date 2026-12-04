@@ -1,12 +1,25 @@
 import React from 'react';
 import { Clock, ShieldCheck, ShieldOff } from 'lucide-react';
-import type { ResolvedBufferSampleClock, SampleClockCalibrationSnapshot } from '../../lib/dsp_pipeline/main';
+import type {
+  ResolvedBufferSampleClock,
+  SampleClockCalibrationSnapshot,
+  WitschiAmplitudeResult,
+  WitschiTestMode,
+} from '../../lib/dsp_pipeline/main';
 import { METRIC_WINDOW_PRESETS, MetricWindowOption, WatchTimegrapherRegressionResult } from '../../lib/frontend/main';
 
 interface HorologicalMetricsBarProps {
-  /** Stage 5 regression computed strictly from the selected Metric Window */
+  /** Stage 4 regression computed strictly from the selected Metric Window */
   regression: WatchTimegrapherRegressionResult;
-  /** Currently selected metric calculation window (10, 30, 60, 120, or 'last-lock') */
+  /** Witschi amplitude & 2.5 ms STFT floor computed from in-window converged Stage 3 Micro epochs */
+  amplitude: WitschiAmplitudeResult;
+  /** Active Witschi escapement test mode */
+  testMode: WitschiTestMode;
+  /** Active Witschi lift angle (deg) */
+  liftAngleDeg: number;
+  /** Number of converged Stage 3 Micro epochs in the active metric window */
+  convergedEpochCount: number;
+  /** Currently selected metric calculation window (10, 30, 60, 120, 240, or 'last-lock') */
   metricWindow: MetricWindowOption;
   onChangeMetricWindow: (option: MetricWindowOption) => void;
   /** True when at least one (segment, parity) inlier pair spans time so OLS rate is defined */
@@ -41,8 +54,23 @@ function formatSignedSecPerDay(val: number): string {
   return `${sign}${val.toFixed(2)}`;
 }
 
+function formatTestModeShort(mode: WitschiTestMode): string {
+  switch (mode) {
+    case 'special1':
+      return 'Spe1 Co-Axial';
+    case 'special2':
+      return 'Spe2 AP';
+    default:
+      return 'Standard';
+  }
+}
+
 export const HorologicalMetricsBar: React.FC<HorologicalMetricsBarProps> = ({
   regression,
+  amplitude,
+  testMode,
+  liftAngleDeg,
+  convergedEpochCount,
   metricWindow,
   onChangeMetricWindow,
   hasValidRate,
@@ -55,7 +83,6 @@ export const HorologicalMetricsBar: React.FC<HorologicalMetricsBarProps> = ({
   resolvedClock,
   onToggleCalibration,
 }) => {
-  // --- Lock / Searching Pill State ---
   const lockBadge = (() => {
     switch (lockState) {
       case 'locked':
@@ -103,7 +130,6 @@ export const HorologicalMetricsBar: React.FC<HorologicalMetricsBarProps> = ({
     }
   })();
 
-  // --- Stage 0 Sample-Clock Calibration Status & Clock Drift (s/day only) ---
   const isCalibrationEnabled = calibratorSnapshot.config.compensationMode !== 'bypass';
   const isCalibrationActive = resolvedClock.source === 'measured' || resolvedClock.source === 'manual';
   const isCalibratingLive =
@@ -128,6 +154,7 @@ export const HorologicalMetricsBar: React.FC<HorologicalMetricsBarProps> = ({
         : 'Inactive';
 
   const isLocked = lockState === 'locked' || lockState === 'paused-locked';
+  const hasValidAmplitude = isLocked && amplitude.status === 'valid' && amplitude.amplitudeDeg !== null;
 
   const metricBasisLabel =
     metricWindow === 'last-lock'
@@ -135,6 +162,36 @@ export const HorologicalMetricsBar: React.FC<HorologicalMetricsBarProps> = ({
         ? `Last Lock (${formatDurationMMSS(lastLockDurationSec)})`
         : 'Last Lock'
       : `Last ${metricWindow}s`;
+
+  const amplitudeTooltip = hasValidAmplitude
+    ? `2.5 ms STFT floor (±${(amplitude.stftFloorDeg ?? 0).toFixed(1)}°) + empirical spread · Δt=${amplitude.liftTimeMs?.toFixed(2) ?? '--'}±${amplitude.liftTimeUncertaintyMs?.toFixed(2) ?? '--'} ms · Tick ${amplitude.evenAmplitudeDeg?.toFixed(0) ?? '--'}° / Tock ${amplitude.oddAmplitudeDeg?.toFixed(0) ?? '--'}°`
+    : amplitude.reason;
+
+  const beatErrorTooltip =
+    regression.beatErrorBasis === 'micro-cfd'
+      ? `2.5 ms STFT CFD floor (±${regression.beatErrorStftFloorMs.toFixed(2)} ms) + epoch spread (±${regression.beatErrorEpochSpreadMs.toFixed(2)} ms) + OLS CI (±${regression.beatErrorOlsCi95Ms.toFixed(2)} ms)`
+      : `Macro Centroid fallback — 2.5 ms STFT window floor (±${regression.beatErrorStftFloorMs.toFixed(2)} ms) + OLS CI (±${regression.beatErrorOlsCi95Ms.toFixed(2)} ms)`;
+
+  const ampValueColor = (() => {
+    if (!hasValidAmplitude || amplitude.amplitudeDeg === null) return 'text-slate-600';
+    if (amplitude.amplitudeDeg >= 270 && amplitude.amplitudeDeg <= 315) return 'text-teal-300';
+    if (amplitude.amplitudeDeg >= 220 && amplitude.amplitudeDeg <= 330) return 'text-slate-100';
+    return 'text-amber-300';
+  })();
+
+  const ampFallbackLabel = (() => {
+    if (!isLocked) return null;
+    switch (amplitude.status) {
+      case 'insufficient-clicks':
+        return testMode === 'standard' ? 'Need ≥3 clicks' : 'Need ≥2 clicks';
+      case 'low-confidence':
+        return 'Awaiting 4/4 gates';
+      case 'out-of-range':
+        return 'Check lift angle';
+      default:
+        return 'Accumulating…';
+    }
+  })();
 
   return (
     <section
@@ -146,7 +203,6 @@ export const HorologicalMetricsBar: React.FC<HorologicalMetricsBarProps> = ({
       <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 bg-[#101727] border-b border-slate-800/80">
         {/* Left: Locked / Searching Info + Stage 0 Clock Calibration Info */}
         <div className="flex flex-wrap items-center gap-2.5">
-          {/* Lock / Searching Status Badge */}
           <div
             data-testid="polished-lock-status"
             className={`inline-flex items-center gap-2 px-3 py-1 rounded-full border text-xs font-mono ${lockBadge.pillClass}`}
@@ -156,7 +212,6 @@ export const HorologicalMetricsBar: React.FC<HorologicalMetricsBarProps> = ({
             <span className="text-slate-400/90 text-[11px] tabular-nums">{lockBadge.detail}</span>
           </div>
 
-          {/* Clock Calibration Active / Inactive + Drift Amount */}
           <div
             data-testid="polished-calibration-status"
             className={`inline-flex flex-wrap items-center gap-2 px-3 py-1 rounded-full border text-xs font-mono ${
@@ -178,9 +233,7 @@ export const HorologicalMetricsBar: React.FC<HorologicalMetricsBarProps> = ({
               <span className="text-slate-400">Calibration:</span>
               <strong
                 data-testid="polished-calibration-active-label"
-                className={
-                  isCalibrationActive ? 'text-emerald-300' : isCalibratingLive ? 'text-sky-300' : 'text-slate-300'
-                }
+                className={isCalibrationActive ? 'text-emerald-300' : isCalibratingLive ? 'text-sky-300' : 'text-slate-300'}
               >
                 {calibrationLabel}
               </strong>
@@ -198,9 +251,7 @@ export const HorologicalMetricsBar: React.FC<HorologicalMetricsBarProps> = ({
                   {formatSignedSecPerDay(driftBiasSPerDay)} s/day
                 </strong>
               ) : (
-                <strong className="text-slate-500">
-                  {!isCalibrationEnabled ? '0.00 s/day' : isCalibratingLive ? 'Measuring…' : '--'}
-                </strong>
+                <strong className="text-slate-500">{!isCalibrationEnabled ? '0.00 s/day' : isCalibratingLive ? 'Measuring…' : '--'}</strong>
               )}
             </span>
 
@@ -216,9 +267,9 @@ export const HorologicalMetricsBar: React.FC<HorologicalMetricsBarProps> = ({
           </div>
         </div>
 
-        {/* Right: Metric Calculation Window Selector */}
+        {/* Right: Witschi Measuring Period / Metric Calculation Window Selector */}
         <div className="flex items-center gap-2">
-          <span className="text-[10px] font-mono uppercase tracking-wider text-slate-500">Window</span>
+          <span className="text-[10px] font-mono uppercase tracking-wider text-slate-500">Period</span>
           <div
             role="group"
             aria-label="Metric Calculation Window"
@@ -248,9 +299,9 @@ export const HorologicalMetricsBar: React.FC<HorologicalMetricsBarProps> = ({
         </div>
       </div>
 
-      {/* Primary Horological Numeric Readouts: Beat Rate (with inline 95% CI uncertainty in s/day ONLY) & Beat Error (ms) */}
-      <div className="grid grid-cols-1 md:grid-cols-2 divide-y md:divide-y-0 md:divide-x divide-slate-800/80">
-        {/* Metric 1: Beat Rate + Inline Uncertainty (strictly s/day ONLY — NO PPM) */}
+      {/* Primary 3-Column Witschi Readouts: Beat Rate (+/- CI), Amplitude (+/- STFT Floor), Beat Error (+/- STFT Floor) */}
+      <div className="grid grid-cols-1 md:grid-cols-3 divide-y md:divide-y-0 md:divide-x divide-slate-800/80">
+        {/* Metric 1: Beat Rate + 95% CI */}
         <div className="px-5 py-4 flex flex-col justify-between">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="text-[11px] font-semibold uppercase tracking-[0.12em] text-slate-400">Beat Rate</span>
@@ -259,11 +310,11 @@ export const HorologicalMetricsBar: React.FC<HorologicalMetricsBarProps> = ({
               {isLocked && regression.inlierCount > 0 ? ` · ${regression.inlierCount} pts` : ''}
             </span>
           </div>
-          <div className="mt-2 flex flex-wrap items-baseline gap-x-4 gap-y-1">
-            <div className="flex items-baseline gap-2">
+          <div className="mt-2 flex flex-wrap items-baseline gap-x-3 gap-y-1">
+            <div className="flex items-baseline gap-1.5">
               <span
                 data-testid="polished-beat-rate-value"
-                className={`text-4xl sm:text-[44px] leading-none font-mono font-semibold tracking-tight tabular-nums ${
+                className={`text-4xl sm:text-[42px] leading-none font-mono font-semibold tracking-tight tabular-nums ${
                   !hasValidRate
                     ? 'text-slate-600'
                     : Math.abs(regression.driftSecPerDay) <= 5
@@ -280,37 +331,96 @@ export const HorologicalMetricsBar: React.FC<HorologicalMetricsBarProps> = ({
 
             <span
               data-testid="polished-uncertainty-value"
-              title="95% confidence interval"
-              className={`text-base sm:text-lg font-mono font-medium tabular-nums ${
+              title="95% confidence interval (OLS + Stage 0 clock SE)"
+              className={`text-sm sm:text-base font-mono font-medium tabular-nums ${
                 hasValidUncertainty ? 'text-sky-300/90' : 'text-slate-600'
               }`}
             >
-              {hasValidUncertainty ? `±${regression.confidence95SecPerDay.toFixed(2)} s/day` : '±--.-- s/day'}
+              {hasValidUncertainty ? `±${regression.confidence95SecPerDay.toFixed(2)} s/d` : '±--.--'}
             </span>
           </div>
         </div>
 
-        {/* Metric 2: Beat Error (ms) */}
-        <div className="px-5 py-4 flex flex-col justify-between">
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-[11px] font-semibold uppercase tracking-[0.12em] text-slate-400">Beat Error</span>
+        {/* Metric 2: Amplitude + 2.5 ms STFT Floor Uncertainty */}
+        <div className="px-5 py-4 flex flex-col justify-between" title={amplitudeTooltip}>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-[11px] font-semibold uppercase tracking-[0.12em] text-slate-400">Amplitude</span>
+            <span className="text-[11px] font-mono text-slate-500 tabular-nums">
+              {formatTestModeShort(testMode)} · {liftAngleDeg.toFixed(1)}°
+              {hasValidAmplitude && amplitude.epochCount > 0 ? ` · ${amplitude.epochCount} ep` : ''}
+            </span>
           </div>
-          <div className="mt-2 flex items-baseline gap-2">
+          <div className="mt-2 flex flex-wrap items-baseline gap-x-3 gap-y-1">
+            <div className="flex items-baseline gap-1">
+              <span
+                data-testid="polished-amplitude-value"
+                className={`text-4xl sm:text-[42px] leading-none font-mono font-semibold tracking-tight tabular-nums ${ampValueColor}`}
+              >
+                {hasValidAmplitude && amplitude.amplitudeDeg !== null ? Math.round(amplitude.amplitudeDeg) : '---'}
+              </span>
+              <span className="text-lg font-mono text-slate-400">°</span>
+            </div>
+
+            {hasValidAmplitude && amplitude.uncertaintyDeg !== null ? (
+              <span
+                data-testid="polished-amplitude-uncertainty"
+                title={amplitudeTooltip}
+                className="text-sm sm:text-base font-mono font-medium text-sky-300/90 tabular-nums"
+              >
+                ±{Math.round(amplitude.uncertaintyDeg)}°
+              </span>
+            ) : (
+              <span
+                data-testid="polished-amplitude-uncertainty"
+                title={amplitudeTooltip}
+                className="text-xs font-mono text-slate-500 tabular-nums"
+              >
+                {ampFallbackLabel ?? '±--°'}
+              </span>
+            )}
+          </div>
+        </div>
+
+        {/* Metric 3: Beat Error + 2.5 ms STFT Floor Uncertainty */}
+        <div className="px-5 py-4 flex flex-col justify-between" title={beatErrorTooltip}>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-[11px] font-semibold uppercase tracking-[0.12em] text-slate-400">Beat Error</span>
+            <span className="text-[11px] font-mono text-slate-500 tabular-nums">
+              {!hasValidBeatError
+                ? '2.5 ms STFT'
+                : regression.beatErrorBasis === 'micro-cfd'
+                  ? `CFD Onset${convergedEpochCount > 0 ? ` · ${convergedEpochCount} ep` : ''}`
+                  : 'Centroid fallback'}
+            </span>
+          </div>
+          <div className="mt-2 flex flex-wrap items-baseline gap-x-3 gap-y-1">
+            <div className="flex items-baseline gap-1.5">
+              <span
+                data-testid="polished-beat-error-value"
+                className={`text-4xl sm:text-[42px] leading-none font-mono font-semibold tracking-tight tabular-nums ${
+                  !hasValidBeatError
+                    ? 'text-slate-600'
+                    : regression.beatErrorMs <= 0.5
+                      ? 'text-amber-300'
+                      : regression.beatErrorMs <= 1.0
+                        ? 'text-amber-200'
+                        : 'text-rose-300'
+                }`}
+              >
+                {hasValidBeatError ? regression.beatErrorMs.toFixed(2) : '--.--'}
+              </span>
+              <span className="text-sm font-mono text-slate-400">ms</span>
+            </div>
+
             <span
-              data-testid="polished-beat-error-value"
-              className={`text-4xl sm:text-[44px] leading-none font-mono font-semibold tracking-tight tabular-nums ${
-                !hasValidBeatError
-                  ? 'text-slate-600'
-                  : regression.beatErrorMs <= 0.5
-                    ? 'text-amber-300'
-                    : regression.beatErrorMs <= 1.0
-                      ? 'text-amber-200'
-                      : 'text-rose-300'
+              data-testid="polished-beat-error-uncertainty"
+              title={beatErrorTooltip}
+              className={`text-sm sm:text-base font-mono font-medium tabular-nums ${
+                !hasValidBeatError ? 'text-slate-600' : regression.beatErrorBasis === 'micro-cfd' ? 'text-sky-300/90' : 'text-amber-300/80'
               }`}
             >
-              {hasValidBeatError ? regression.beatErrorMs.toFixed(2) : '--.--'}
+              {hasValidBeatError ? `±${regression.beatErrorUncertaintyMs.toFixed(2)} ms` : '±--.--'}
             </span>
-            <span className="text-sm font-mono text-slate-400">ms</span>
           </div>
         </div>
       </div>

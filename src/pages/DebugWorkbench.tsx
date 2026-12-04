@@ -19,6 +19,8 @@ import { WatchTimegrapherRegressionPanel } from '../components/WatchTimegrapherR
 import { bphToTickPeriodMs, sanitizeWatchBph } from '../lib/watchBph';
 import {
   AGGRESSIVE_COMB_INTERFERENCE_HZ,
+  COMMON_LIFT_ANGLE_PRESETS_DEG,
+  DEFAULT_LIFT_ANGLE_DEG,
   DEFAULT_RADON_BOOTSTRAP_BEATS,
   DEFAULT_SAMPLE_CLOCK_CALIBRATION_CONFIG,
   DEFAULT_STAGE1_FMAX_HZ,
@@ -27,13 +29,19 @@ import {
   DEFAULT_STAGE2_COMB_MARGIN_SIGMA,
   DEFAULT_STAGE2_COMB_MAX_HARMONIC,
   DEFAULT_WHITENING_GAMMA,
+  DEFAULT_WITSCHI_TEST_MODE,
+  MAX_LIFT_ANGLE_DEG,
+  MIN_LIFT_ANGLE_DEG,
   SampleClockCalibrationConfig,
   SampleClockCalibrator,
   StampedBufferClock,
   StreamPipelineConfig,
   TimegrapherStreamProcessor,
+  WitschiTestMode,
   deriveCombMaxHarmonic,
+  getDefaultLiftAngleForTestMode,
   resolveBufferSampleClock,
+  sanitizeLiftAngleDeg,
   streamClipThroughPipeline,
 } from '../lib/dsp_pipeline/main';
 import {
@@ -63,6 +71,9 @@ export function DebugWorkbench({ onNavigate }: DebugWorkbenchProps) {
   const [liveHorizonSec, setLiveHorizonSec] = useState<number>(DEFAULT_LIVE_HORIZON_SEC);
 
   const [watchBph, setWatchBph] = useState<number>(21600);
+  const [testMode, setTestMode] = useState<WitschiTestMode>(DEFAULT_WITSCHI_TEST_MODE);
+  const [liftAngleDeg, setLiftAngleDeg] = useState<number>(DEFAULT_LIFT_ANGLE_DEG);
+  const [hasCustomLiftAngle, setHasCustomLiftAngle] = useState<boolean>(false);
   const [stage2CombCancellationEnabled, setStage2CombCancellationEnabled] = useState<boolean>(DEFAULT_STAGE2_COMB_CANCELLATION_ENABLED);
   const [stage2CombMaxHarmonic, setStage2CombMaxHarmonic] = useState<number>(DEFAULT_STAGE2_COMB_MAX_HARMONIC);
   const [stage2CombMarginSigma, setStage2CombMarginSigma] = useState<number>(DEFAULT_STAGE2_COMB_MARGIN_SIGMA);
@@ -117,6 +128,26 @@ export function DebugWorkbench({ onNavigate }: DebugWorkbenchProps) {
   }
 
   const activeBph = sanitizeWatchBph(watchBph) || 21600;
+  const activeLiftAngleDeg = sanitizeLiftAngleDeg(liftAngleDeg, testMode);
+
+  const handleChangeTestMode = useCallback(
+    (nextMode: WitschiTestMode) => {
+      setTestMode(nextMode);
+      if (!hasCustomLiftAngle) {
+        setLiftAngleDeg(getDefaultLiftAngleForTestMode(nextMode));
+      }
+    },
+    [hasCustomLiftAngle],
+  );
+
+  const handleChangeLiftAngle = useCallback(
+    (nextAngle: number) => {
+      const sanitized = sanitizeLiftAngleDeg(nextAngle, testMode);
+      setLiftAngleDeg(sanitized);
+      setHasCustomLiftAngle(Math.abs(sanitized - getDefaultLiftAngleForTestMode(testMode)) > 1e-6);
+    },
+    [testMode],
+  );
 
   const currentStreamConfig = useMemo<StreamPipelineConfig>(
     () => ({
@@ -183,7 +214,7 @@ export function DebugWorkbench({ onNavigate }: DebugWorkbenchProps) {
     });
   }, [pipelineMode]);
 
-  // Apply mid-stream Stage 1/2/BPH setting updates seamlessly into the live TimegrapherStreamProcessor
+  // Apply mid-stream Stage 1/2/BPH setting updates seamlessly into the live stream processor
   useEffect(() => {
     if (pipelineMode === 'buffer') return;
     const proc = liveProcessorRef.current;
@@ -202,7 +233,7 @@ export function DebugWorkbench({ onNavigate }: DebugWorkbenchProps) {
     }
   }, [pipelineMode, currentStreamConfig]);
 
-  // Recorded Buffer Mode: replay activeSignal.rawSamples through the EXACT SAME source-blind streaming DSP pipeline
+  // Recorded Buffer Mode: replay activeSignal.rawSamples through the streaming DSP pipeline
   const bufferCollator = useMemo(() => {
     if (pipelineMode !== 'buffer') return null;
     const events = streamClipThroughPipeline(activeSignal.rawSamples, currentStreamConfig);
@@ -217,17 +248,21 @@ export function DebugWorkbench({ onNavigate }: DebugWorkbenchProps) {
       return bufferCollator.project({
         resolvedClock: pipelineBufferClock,
         horizonSec: 0,
+        testMode,
+        liftAngleDeg: activeLiftAngleDeg,
         fallbackConfig: currentStreamConfig,
       });
     }
     return liveCollatorRef.current!.project({
       resolvedClock: pipelineBufferClock,
       horizonSec: liveHorizonSec,
+      testMode,
+      liftAngleDeg: activeLiftAngleDeg,
       fallbackConfig: currentStreamConfig,
     });
     // liveRevision intentionally drives reactive re-projection on M-beat events
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pipelineMode, bufferCollator, pipelineBufferClock, liveHorizonSec, currentStreamConfig, liveRevision]);
+  }, [pipelineMode, bufferCollator, pipelineBufferClock, liveHorizonSec, testMode, activeLiftAngleDeg, currentStreamConfig, liveRevision]);
 
   const stopLivePcmStream = useCallback(() => {
     if (livePcmUnsubRef.current) {
@@ -560,7 +595,7 @@ export function DebugWorkbench({ onNavigate }: DebugWorkbenchProps) {
   const isLivePipeline = pipelineMode !== 'buffer';
   const stage1Analysis = activeSnapshot.stage1;
   const stage2FoldingAnalysis = activeSnapshot.stage2;
-  const stage4ExtractionAnalysis = activeSnapshot.stage4;
+  const stage3ExtractionAnalysis = activeSnapshot.stage3;
   const displayDurationSec = isLivePipeline ? activeSnapshot.windowEndSec : activeSignal.rawDurationSec;
 
   return (
@@ -569,7 +604,7 @@ export function DebugWorkbench({ onNavigate }: DebugWorkbenchProps) {
       <header className="flex items-center justify-between gap-8 px-6 py-3.5 bg-white border-b border-slate-200">
         {/* Zone 1: Single text element wordmark */}
         <a
-          href="/"
+          href={import.meta.env.BASE_URL}
           onClick={(e) => {
             if (onNavigate) {
               e.preventDefault();
@@ -579,7 +614,7 @@ export function DebugWorkbench({ onNavigate }: DebugWorkbenchProps) {
           className="text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0"
           title="Return to Timegrapher Frontend"
         >
-          SignalBook
+          Timegrapher
         </a>
 
         {/* Zone 2: Concise single-line text navigation links */}
@@ -609,16 +644,16 @@ export function DebugWorkbench({ onNavigate }: DebugWorkbenchProps) {
             Stage 2 Folding
           </a>
           <a
-            href="#stage4-micro-fold"
+            href="#stage3-micro-fold"
             className="hover:text-slate-900 hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0"
           >
-            Onset Fold
+            Stage 3 Micro
           </a>
           <a
-            href="#stage4-5-timegrapher"
+            href="#stage3-4-timegrapher"
             className="hover:text-slate-900 hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0"
           >
-            Stage 4/5 Timegrapher
+            Stage 3/4 Timegrapher
           </a>
         </nav>
 
@@ -650,7 +685,7 @@ export function DebugWorkbench({ onNavigate }: DebugWorkbenchProps) {
           liveHorizonSec={liveHorizonSec}
           liveTelemetry={liveTelemetry}
           liveSessionBeats={activeSnapshot.sessionTotalBeats}
-          liveLockState={stage4ExtractionAnalysis.pllState.lockState}
+          liveLockState={stage3ExtractionAnalysis.pllState.lockState}
           playbackState={playbackState}
           onToggleMicConnection={handleToggleMicConnection}
           onToggleLiveCapture={handleToggleLiveCapture}
@@ -685,12 +720,55 @@ export function DebugWorkbench({ onNavigate }: DebugWorkbenchProps) {
               <div className="flex flex-wrap items-center gap-2 text-xs font-mono text-slate-500 mt-0.5 tabular-nums">
                 <span>Stage 0 Clock Calibration</span>
                 <span aria-hidden="true">·</span>
-                <span>Stage 1 Streaming STFT Soft-PHAT</span>
+                <span>Stage 1 Unified 2D STFT Soft-PHAT (2.5 ms)</span>
                 <span aria-hidden="true">·</span>
-                <span>Stage 2 Radon + Kalman 2×T₀ Fold</span>
+                <span>Stage 2 Radon + 2D Wiener Fold</span>
                 <span aria-hidden="true">·</span>
-                <span>Stage 4/5 Matched Filter &amp; Consensus OLS</span>
+                <span>Stage 3/4 Repeating 2D CFD &amp; OLS</span>
               </div>
+            </div>
+
+            {/* Witschi Test Mode & Lift Angle Controls */}
+            <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+              <label className="inline-flex items-center gap-1.5 text-xs font-mono text-slate-700 bg-white border border-slate-300 rounded-md px-2.5 py-1.5 shadow-xs">
+                <span className="text-slate-500 uppercase tracking-wide">Mode</span>
+                <select
+                  aria-label="Debug Witschi Test Mode"
+                  data-testid="debug-test-mode-select"
+                  value={testMode}
+                  onChange={(e) => handleChangeTestMode(e.target.value as WitschiTestMode)}
+                  className="bg-transparent font-semibold text-slate-900 focus:outline-none cursor-pointer"
+                >
+                  <option value="standard">Standard (Lever)</option>
+                  <option value="special1">Special 1 (Co-Axial)</option>
+                  <option value="special2">Special 2 (AP)</option>
+                </select>
+              </label>
+
+              <label className="inline-flex items-center gap-1.5 text-xs font-mono text-slate-700 bg-white border border-slate-300 rounded-md px-2.5 py-1.5 shadow-xs">
+                <span className="text-slate-500 uppercase tracking-wide">Lift</span>
+                <input
+                  type="number"
+                  list="debug-lift-angle-presets"
+                  aria-label="Debug Lift Angle Degrees"
+                  data-testid="debug-lift-angle-input"
+                  min={MIN_LIFT_ANGLE_DEG}
+                  max={MAX_LIFT_ANGLE_DEG}
+                  step={0.5}
+                  value={activeLiftAngleDeg}
+                  onChange={(e) => {
+                    const v = Number(e.target.value);
+                    if (Number.isFinite(v)) handleChangeLiftAngle(v);
+                  }}
+                  className="w-12 text-right font-semibold text-slate-900 bg-transparent focus:outline-none tabular-nums"
+                />
+                <span className="text-slate-500">°</span>
+                <datalist id="debug-lift-angle-presets">
+                  {COMMON_LIFT_ANGLE_PRESETS_DEG.map((ang) => (
+                    <option key={ang} value={ang} />
+                  ))}
+                </datalist>
+              </label>
             </div>
           </div>
 
@@ -754,15 +832,15 @@ export function DebugWorkbench({ onNavigate }: DebugWorkbenchProps) {
             />
           </div>
 
-          {/* STAGE 4 MICRO: 2 kHz Super-Fold & Cross-Parity Onset Visualization */}
-          <div id="stage4-micro-fold">
-            <MicroOnsetFoldPanel extractionResult={stage4ExtractionAnalysis} />
+          {/* STAGE 3 MICRO: Repeating Adaptive 2D Fold, Leading-Edge Onsets & Lift Time */}
+          <div id="stage3-micro-fold">
+            <MicroOnsetFoldPanel extractionResult={stage3ExtractionAnalysis} />
           </div>
 
-          {/* STAGE 4/5: Unified Beat Extraction, Lock Timeline & Consensus-Gated OLS Timegrapher */}
-          <div id="stage4-5-timegrapher">
+          {/* STAGE 3/4: Unified Beat Extraction, Lock Timeline & Consensus-Gated OLS Timegrapher */}
+          <div id="stage3-4-timegrapher">
             <WatchTimegrapherRegressionPanel
-              extractionResult={stage4ExtractionAnalysis}
+              extractionResult={stage3ExtractionAnalysis}
               unfoldedBeats={activeSnapshot.unfoldedBeats}
               rawDurationSec={displayDurationSec}
               windowStartSec={activeSnapshot.windowStartSec}

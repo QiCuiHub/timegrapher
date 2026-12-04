@@ -4,10 +4,13 @@ import kalmanFilterPkg from 'kalman-filter';
 import {
   PipelineStreamEvent,
   ResolvedBufferSampleClock,
+  STFT_BEAT_ERROR_CENTROID_FLOOR_MS,
+  STFT_BEAT_ERROR_CFD_FLOOR_MS,
   Stage2FoldEvent,
-  Stage4BlockEvent,
-  Stage4MicroEvent,
+  Stage3BlockEvent,
+  Stage3MicroEvent,
   TimegrapherPllState,
+  amplitudeDegToLiftTimeMs,
   makeInitialKalmanCovariance,
   resolveBufferSampleClock,
   streamClipThroughPipeline,
@@ -66,10 +69,10 @@ function makeDummyPll(bph = 21600): TimegrapherPllState {
 }
 
 // ============================================================================
-// 1. STAGE 5 CONSENSUS-GATED PARITY-COUPLED OLS (stage5LinearRegression.ts)
+// 1. STAGE 4 CONSENSUS-GATED PARITY-COUPLED OLS (stage4LinearRegression.ts)
 // ============================================================================
 
-test('Stage 5 LMS/MSAC consensus gate rejects 40% clustered bumps and single-parity outliers cleanly', () => {
+test('Stage 4 LMS/MSAC consensus gate rejects 40% clustered bumps and single-parity outliers cleanly', () => {
   const bph = 21600;
   const T = 3600 / bph;
   const trueDrift = 10.0;
@@ -121,7 +124,7 @@ test('Stage 5 LMS/MSAC consensus gate rejects 40% clustered bumps and single-par
   assert.ok(Math.abs(rOdd.beatErrorMs - trueBeMs) < 0.05);
 });
 
-test('Stage 5 handles 3-inlier short clips, imbalanced parity, and symmetric all-odd beats cleanly', () => {
+test('Stage 4 handles 3-inlier short clips, imbalanced parity, and symmetric all-odd beats cleanly', () => {
   const bph = 21600;
   const T = 3600 / bph;
   const slope = 10.0 / 86.4;
@@ -183,7 +186,7 @@ test('Stage 5 handles 3-inlier short clips, imbalanced parity, and symmetric all
   assert.ok(Math.abs(rOddOnly.driftSecPerDay - 10.0) < 0.1);
 });
 
-test('Stage 5 preserves beatIndex & parity on RawBeatTimestamp[] and uses unrounded 21,600 BPH period', () => {
+test('Stage 4 preserves beatIndex & parity on RawBeatTimestamp[] and uses unrounded 21,600 BPH period', () => {
   const bph = 21600;
   const T = 3600 / bph;
   const actualT = T * (1 - 12.0 / 86400);
@@ -220,7 +223,7 @@ test('Stage 5 preserves beatIndex & parity on RawBeatTimestamp[] and uses unroun
   assert.ok(Math.abs(rMid.beatErrorMs - 0.5) < 0.02);
 });
 
-test('Stage 5 handles duplicate timestamps safely, avoids large-timestamp S_xx cancellation, calibrates Student-t CI95, and propagates clockUncertaintyPpm in quadrature', () => {
+test('Stage 4 handles duplicate timestamps safely, avoids large-timestamp S_xx cancellation, calibrates Student-t CI95, and propagates clockUncertaintyPpm in quadrature', () => {
   const bph = 21600;
   const T = 3600 / bph;
   const slope = 10.0 / 86.4;
@@ -310,7 +313,7 @@ test('Stage 5 handles duplicate timestamps safely, avoids large-timestamp S_xx c
   assert.ok(covered / trials >= 0.88, `Expected ~95% CI coverage, got ${((covered / trials) * 100).toFixed(1)}%`);
 });
 
-test('Stage 5 multi-segment fixed-effects OLS is immune to +80 ms jumps, tiny-BE parity swaps, and singleton segments', () => {
+test('Stage 4 multi-segment fixed-effects OLS is immune to +80 ms jumps, tiny-BE parity swaps, and singleton segments', () => {
   const bph = 21600;
   const T = 3600 / bph;
   const trueDrift = 12.0;
@@ -401,7 +404,7 @@ test('Stage 5 multi-segment fixed-effects OLS is immune to +80 ms jumps, tiny-BE
 // 2. DATA COLLATION (PipelineCollator)
 // ============================================================================
 
-test('PipelineCollator dynamically scales Stage 0 wall-clock (+50 ppm / Auto / Manual / Bypass) shifting Stage 5 rate by +4.32 s/d without re-streaming PCM', () => {
+test('PipelineCollator dynamically scales Stage 0 wall-clock (+50 ppm / Auto / Manual / Bypass) shifting Stage 4 rate by +4.32 s/d without re-streaming PCM', () => {
   const sampleRate = 48000;
   const pcm = synthesizeWatchTimegrapherPcm({
     sampleRate,
@@ -437,18 +440,18 @@ test('PipelineCollator dynamically scales Stage 0 wall-clock (+50 ppm / Auto / M
   const snapAuto = collator.project({ resolvedClock: clockAuto, horizonSec: 0 });
   const snapManual = collator.project({ resolvedClock: clockManual, horizonSec: 0 });
 
-  const s5Bypass = regressWatchBeatPoints(snapBypass.stage4, { bph: 21600 });
-  const s5Auto = regressWatchBeatPoints(snapAuto.stage4, { bph: 21600 });
-  const s5Manual = regressWatchBeatPoints(snapManual.stage4, { bph: 21600 });
+  const s4Bypass = regressWatchBeatPoints(snapBypass.stage3, { bph: 21600 });
+  const s4Auto = regressWatchBeatPoints(snapAuto.stage3, { bph: 21600 });
+  const s4Manual = regressWatchBeatPoints(snapManual.stage3, { bph: 21600 });
 
   // +50 ppm ADC clock => +4.32 s/day shift; -25 ppm manual => -2.16 s/day shift
   assert.ok(
-    Math.abs(s5Auto.driftSecPerDay - s5Bypass.driftSecPerDay - 4.32) < 0.05,
-    `Expected +4.32 s/d shift for +50 ppm Auto clock, got ${(s5Auto.driftSecPerDay - s5Bypass.driftSecPerDay).toFixed(3)}`,
+    Math.abs(s4Auto.driftSecPerDay - s4Bypass.driftSecPerDay - 4.32) < 0.05,
+    `Expected +4.32 s/d shift for +50 ppm Auto clock, got ${(s4Auto.driftSecPerDay - s4Bypass.driftSecPerDay).toFixed(3)}`,
   );
   assert.ok(
-    Math.abs(s5Manual.driftSecPerDay - s5Bypass.driftSecPerDay - -2.16) < 0.05,
-    `Expected -2.16 s/d shift for -25 ppm Manual clock, got ${(s5Manual.driftSecPerDay - s5Bypass.driftSecPerDay).toFixed(3)}`,
+    Math.abs(s4Manual.driftSecPerDay - s4Bypass.driftSecPerDay - -2.16) < 0.05,
+    `Expected -2.16 s/d shift for -25 ppm Manual clock, got ${(s4Manual.driftSecPerDay - s4Bypass.driftSecPerDay).toFixed(3)}`,
   );
   assert.equal(snapAuto.clock.source, 'measured');
   assert.equal(snapManual.clock.source, 'manual');
@@ -474,7 +477,7 @@ test('PipelineCollator rolling horizon (15s / 60s) clips points & lockTimeline t
     const gridEven = 2 * cMid;
     const arrivalEven = 0.08 + gridEven * actualT;
     const arrivalOdd = arrivalEven + actualT + trueBeSec;
-    const blk: Stage4BlockEvent = {
+    const blk: Stage3BlockEvent = {
       blockIdx: b,
       cStart,
       cEnd,
@@ -512,32 +515,32 @@ test('PipelineCollator rolling horizon (15s / 60s) clips points & lockTimeline t
       kalmanAlignedRowsCount: b,
       isPartialFlush: false,
     };
-    blockEvents.push({ type: 'stage4-block', block: blk });
+    blockEvents.push({ type: 'stage3-block', block: blk });
   }
   collator.ingest(blockEvents);
 
   const fullSnap = collator.project({ resolvedClock: makeNominalClock(), horizonSec: 0 });
-  assert.equal(fullSnap.stage4.points.length, totalBlocks * 2);
+  assert.equal(fullSnap.stage3.points.length, totalBlocks * 2);
   assert.equal(fullSnap.windowStartSec, 0);
 
   for (const horizonSec of [15, 60]) {
     const snap = collator.project({ resolvedClock: makeNominalClock(), horizonSec });
     const expectedStart = snap.elapsedSec - horizonSec;
     assert.ok(Math.abs(snap.windowStartSec - expectedStart) < 1e-3);
-    assert.ok(snap.stage4.points.length > 4 && snap.stage4.points.length < fullSnap.stage4.points.length);
-    assert.ok(snap.stage4.points.every((pt) => pt.arrivalTimeSec >= snap.windowStartSec - 1e-4));
-    assert.ok(snap.stage4.lockTimeline.every((seg) => seg.startTimeSec >= snap.windowStartSec - 0.01));
+    assert.ok(snap.stage3.points.length > 4 && snap.stage3.points.length < fullSnap.stage3.points.length);
+    assert.ok(snap.stage3.points.every((pt) => pt.arrivalTimeSec >= snap.windowStartSec - 1e-4));
+    assert.ok(snap.stage3.lockTimeline.every((seg) => seg.startTimeSec >= snap.windowStartSec - 0.01));
 
     // Re-centered Y-axis: mean phaseDeviationMs inside the rolling window stays centered near 0 ms (not shifted by +40 ms!)
-    const meanDev = snap.stage4.points.reduce((s, p) => s + p.phaseDeviationMs, 0) / snap.stage4.points.length;
+    const meanDev = snap.stage3.points.reduce((s, p) => s + p.phaseDeviationMs, 0) / snap.stage3.points.length;
     assert.ok(
       Math.abs(meanDev) < 1.0,
       `horizon=${horizonSec}s: expected phaseDeviationMs re-centered near 0 ms, got mean ${meanDev.toFixed(3)} ms`,
     );
 
-    const s5 = regressWatchBeatPoints(snap.stage4, { bph });
-    assert.ok(Math.abs(s5.driftSecPerDay - trueDrift) < 0.1, `horizon=${horizonSec}s: got rate ${s5.driftSecPerDay}`);
-    assert.ok(Math.abs(s5.beatErrorMs - 0.5) < 0.02, `horizon=${horizonSec}s: got BE ${s5.beatErrorMs}`);
+    const s4 = regressWatchBeatPoints(snap.stage3, { bph });
+    assert.ok(Math.abs(s4.driftSecPerDay - trueDrift) < 0.1, `horizon=${horizonSec}s: got rate ${s4.driftSecPerDay}`);
+    assert.ok(Math.abs(s4.beatErrorMs - 0.5) < 0.02, `horizon=${horizonSec}s: got BE ${s4.beatErrorMs}`);
   }
 });
 
@@ -558,7 +561,7 @@ test('PipelineCollator applies non-destructive Micro 3x shifts (1x -> 2x -> 3x) 
     const tO = tE + actualT + 0.002; // 2.0 ms macro centroid bias
     collator.ingest([
       {
-        type: 'stage4-block',
+        type: 'stage3-block',
         block: {
           blockIdx: b,
           cStart,
@@ -602,11 +605,11 @@ test('PipelineCollator applies non-destructive Micro 3x shifts (1x -> 2x -> 3x) 
   }
 
   const baseSnap = collator.project({ resolvedClock: makeNominalClock(), horizonSec: 0 });
-  const baseS5 = regressWatchBeatPoints(baseSnap.stage4, { bph });
-  assert.ok(Math.abs(baseS5.beatErrorMs - 2.0) < 0.02);
+  const baseS4 = regressWatchBeatPoints(baseSnap.stage3, { bph });
+  assert.ok(Math.abs(baseS4.beatErrorMs - 2.0) < 0.02);
 
   // Progressively upgrade Micro pass 0 from 1x -> 2x -> 3x (final) removing the 2.0 ms centroid bias to 0.40 ms
-  const makeMicroEv = (cycles: number, isFinal: boolean, deltaOddSec: number, beMs: number): Stage4MicroEvent => ({
+  const makeMicroEv = (cycles: number, isFinal: boolean, deltaOddSec: number, beMs: number): Stage3MicroEvent => ({
     segmentId: 0,
     passIndex: 0,
     isFinal,
@@ -638,21 +641,60 @@ test('PipelineCollator applies non-destructive Micro 3x shifts (1x -> 2x -> 3x) 
     [16, false, -0.0024, 0.6],
     [24, true, -0.0026, 0.4],
   ] as const) {
-    collator.ingest([{ type: 'stage4-micro', micro: makeMicroEv(cycles, isFinal, deltaOddSec, expectedBe) }]);
+    collator.ingest([{ type: 'stage3-micro', micro: makeMicroEv(cycles, isFinal, deltaOddSec, expectedBe) }]);
     const snap = collator.project({ resolvedClock: makeNominalClock(), horizonSec: 0 });
-    const s5 = regressWatchBeatPoints(snap.stage4, { bph });
+    const s4 = regressWatchBeatPoints(snap.stage3, { bph });
     assert.equal(
-      snap.stage4.microSuperFoldCount,
+      snap.stage3.microSuperFoldCount,
       1,
       'Upgrading passIndex 0 in-place must replace 1x -> 2x -> 3x without duplicating entries',
     );
-    assert.equal(snap.stage4.microRepresentativeFold?.cycleCount, cycles);
-    assert.ok(Math.abs(s5.beatErrorMs - expectedBe) < 0.02, `cycles=${cycles}: expected BE ${expectedBe} ms, got ${s5.beatErrorMs}`);
+    assert.equal(snap.stage3.microRepresentativeFold?.cycleCount, cycles);
+    assert.ok(Math.abs(s4.beatErrorMs - expectedBe) < 0.02, `cycles=${cycles}: expected BE ${expectedBe} ms, got ${s4.beatErrorMs}`);
     assert.ok(
-      Math.abs(s5.driftSecPerDay - baseS5.driftSecPerDay) < 1e-6,
-      `Non-destructive Micro shift must leave within-segment OLS drift rate strictly invariant (${s5.driftSecPerDay} vs ${baseS5.driftSecPerDay})`,
+      Math.abs(s4.driftSecPerDay - baseS4.driftSecPerDay) < 1e-6,
+      `Non-destructive Micro shift must leave within-segment OLS drift rate strictly invariant (${s4.driftSecPerDay} vs ${baseS4.driftSecPerDay})`,
     );
   }
+
+  // Pure Fallback Policy: low-confidence Micro events must preserve Macro Centroid BE and expose gate diagnostics
+  const lowEv: Stage3MicroEvent = {
+    ...makeMicroEv(24, true, -0.0026, 0.4),
+    snapshot: {
+      ...makeMicroEv(24, true, -0.0026, 0.4).snapshot,
+      highConfidence: false,
+      fallbackToCentroid: true,
+      gates: {
+        splitHalfPassed: true,
+        splitHalfBeatErrorDiffMs: 0.05,
+        splitHalfLogCorr: 0.94,
+        preOnsetPassed: true,
+        preOnsetCoincZ: 1.1,
+        preOnsetCrossZ: 0.4,
+        clickPowerPassed: false,
+        evenPeakCount: 1,
+        oddPeakCount: 1,
+        evenMaxZ: 120,
+        oddMaxZ: 115,
+        backgroundPassed: true,
+        bgMaxZ: 2.8,
+      },
+    },
+    segmentSummary: {
+      highConfidence: false,
+      xcorrSimilarity: 0.94,
+      evenBurstSpanMs: 8.0,
+      oddBurstSpanMs: 8.0,
+      fallbackToCentroid: true,
+    },
+  };
+  collator.ingest([{ type: 'stage3-micro', micro: lowEv }]);
+  const lowSnap = collator.project({ resolvedClock: makeNominalClock(), horizonSec: 0 });
+  const lowS4 = regressWatchBeatPoints(lowSnap.stage3, { bph });
+  assert.equal(lowSnap.stage3.microBeatErrorConfidence, 'low');
+  assert.equal(lowSnap.stage3.microFallbackToCentroid, true);
+  assert.equal(lowSnap.stage3.microGates?.clickPowerPassed, false);
+  assert.ok(Math.abs(lowS4.beatErrorMs - 2.0) < 0.02, `Low-confidence fallback must keep Macro BE ~2.0 ms, got ${lowS4.beatErrorMs}`);
 });
 
 test('PipelineCollator guards full M-beat Stage 2 fold against tiny <50% partial flushed tail, enforces MAX_COLLATED_SESSION_BEATS cap, and resets cleanly', () => {
@@ -732,7 +774,7 @@ test('PipelineCollator guards full M-beat Stage 2 fold against tiny <50% partial
       };
     });
     capEvents.push({
-      type: 'stage4-block',
+      type: 'stage3-block',
       block: {
         blockIdx: Math.floor(start / batchSize),
         cStart: start,
@@ -752,14 +794,14 @@ test('PipelineCollator guards full M-beat Stage 2 fold against tiny <50% partial
   assert.equal(collator.sessionBeatCount, totalIngested);
   const capSnap = collator.project({ resolvedClock: makeNominalClock(), horizonSec: 0 });
   assert.equal(capSnap.sessionTotalBeats, totalIngested);
-  assert.equal(capSnap.stage4.points.length, MAX_COLLATED_SESSION_BEATS);
+  assert.equal(capSnap.stage3.points.length, MAX_COLLATED_SESSION_BEATS);
 
   // 3) pipeline-reset and reset() clear all collated state
   collator.ingest([{ type: 'pipeline-reset', reason: 'bph-change', bph: 28800, sampleRate: 48000 }]);
   assert.equal(collator.hasData, false);
   assert.equal(collator.sessionBeatCount, 0);
   const resetSnap = collator.project({ resolvedClock: makeNominalClock(), horizonSec: 0 });
-  assert.equal(resetSnap.stage4.points.length, 0);
+  assert.equal(resetSnap.stage3.points.length, 0);
   assert.equal(resetSnap.stage2.hasGlobalEpochLock, false);
 
   collator.ingest([{ type: 'stage2-fold', fold: fullFold }]);
@@ -839,7 +881,7 @@ test('PipelineCollator supports last-lock segment isolation and beat-anchored sh
     const tO = tE + actualT0 + 0.0008;
     collator.ingest([
       {
-        type: 'stage4-block',
+        type: 'stage3-block',
         block: {
           blockIdx: b,
           cStart,
@@ -885,7 +927,7 @@ test('PipelineCollator supports last-lock segment isolation and beat-anchored sh
   // Searching gap: cycles 32..39 (t = 10.67..13.33s)
   collator.ingest([
     {
-      type: 'stage4-block',
+      type: 'stage3-block',
       block: {
         blockIdx: 4,
         cStart: 32,
@@ -915,7 +957,7 @@ test('PipelineCollator supports last-lock segment isolation and beat-anchored sh
     const tO = tE + actualT1 + 0.00025;
     collator.ingest([
       {
-        type: 'stage4-block',
+        type: 'stage3-block',
         block: {
           blockIdx: bIdx,
           cStart,
@@ -981,10 +1023,10 @@ test('PipelineCollator supports last-lock segment isolation and beat-anchored sh
   // 1) 'last-lock' isolates Segment 1 exclusively (-12.0 s/d, 0.25 ms BE), ignoring Segment 0 (+25.0 s/d)
   const lastLockSnap = collator.project({ resolvedClock: makeNominalClock(), windowMode: 'last-lock' });
   assert.equal(lastLockSnap.latestLockSegmentId, 1);
-  assert.equal(lastLockSnap.stage4.points.length, 8);
-  assert.ok(lastLockSnap.stage4.points.every((p) => p.segmentId === 1));
+  assert.equal(lastLockSnap.stage3.points.length, 8);
+  assert.ok(lastLockSnap.stage3.points.every((p) => p.segmentId === 1));
   assert.ok(lastLockSnap.lastLockDurationSec >= 10.5, `Expected lastLockDurationSec >= 10.5s, got ${lastLockSnap.lastLockDurationSec}`);
-  const lastLockFit = regressWatchBeatPoints(lastLockSnap.stage4, { bph });
+  const lastLockFit = regressWatchBeatPoints(lastLockSnap.stage3, { bph });
   assert.ok(Math.abs(lastLockFit.driftSecPerDay - drift1) < 0.15, `Expected ${drift1} s/d, got ${lastLockFit.driftSecPerDay}`);
   assert.ok(Math.abs(lastLockFit.beatErrorMs - 0.25) < 0.02, `Expected 0.25 ms BE, got ${lastLockFit.beatErrorMs}`);
 
@@ -994,7 +1036,220 @@ test('PipelineCollator supports last-lock segment isolation and beat-anchored sh
     horizonSec: 5,
     anchorToLatestBeat: true,
   });
-  assert.ok(short5sSnap.stage4.points.length >= 4, `Expected >= 4 beats in anchored 5s window, got ${short5sSnap.stage4.points.length}`);
-  const short5sFit = regressWatchBeatPoints(short5sSnap.stage4, { bph });
+  assert.ok(short5sSnap.stage3.points.length >= 4, `Expected >= 4 beats in anchored 5s window, got ${short5sSnap.stage3.points.length}`);
+  const short5sFit = regressWatchBeatPoints(short5sSnap.stage3, { bph });
   assert.ok(Math.abs(short5sFit.driftSecPerDay - drift1) < 0.15, `Expected ${drift1} s/d in 5s window, got ${short5sFit.driftSecPerDay}`);
+});
+
+test('Stage 4 Beat Error uncertainty combines locked 2.5 ms STFT floor (CFD vs Centroid), OLS CI95, and multi-epoch spread in quadrature', () => {
+  const bph = 21600;
+  const T = 3600 / bph;
+  const slope = 8.0 / 86.4;
+
+  const makeJitteredPoints = (jitterMs: number) => {
+    const pts = [];
+    for (let b = 0; b < 8; b++) {
+      const tE = 1.0 + b * 16 * T;
+      const tO = tE + T;
+      const j = (b % 2 === 0 ? 1 : -1) * jitterMs;
+      pts.push(
+        {
+          beatIndex: 7 + b * 16,
+          parity: 'even' as const,
+          arrivalTimeSec: tE,
+          nominalTimeSec: tE,
+          phaseDeviationMs: slope * tE - 0.25 + j,
+          peakAmplitude: 1,
+        },
+        {
+          beatIndex: 8 + b * 16,
+          parity: 'odd' as const,
+          arrivalTimeSec: tO,
+          nominalTimeSec: tO,
+          phaseDeviationMs: slope * tO + 0.25 - j,
+          peakAmplitude: 1,
+        },
+      );
+    }
+    return pts;
+  };
+
+  // Clean beats on raw array default to macro-centroid basis -> 1.25 ms STFT floor
+  const cleanMacro = regressWatchBeatPoints(makeJitteredPoints(0), { bph });
+  assert.equal(cleanMacro.beatErrorBasis, 'macro-centroid');
+  assert.equal(cleanMacro.beatErrorStftFloorMs, STFT_BEAT_ERROR_CENTROID_FLOOR_MS);
+  assert.equal(cleanMacro.beatErrorOlsCi95Ms, 0);
+  assert.equal(cleanMacro.beatErrorUncertaintyMs, 1.25);
+
+  // Explicit micro-cfd basis applies ~0.204 ms STFT floor and combines OLS CI95 + epoch spread in exact quadrature
+  const cleanCfd = regressWatchBeatPoints(makeJitteredPoints(0), { bph, beatErrorBasis: 'micro-cfd' });
+  assert.equal(cleanCfd.beatErrorBasis, 'micro-cfd');
+  assert.ok(Math.abs(cleanCfd.beatErrorStftFloorMs - STFT_BEAT_ERROR_CFD_FLOOR_MS) < 0.002);
+  assert.equal(cleanCfd.beatErrorUncertaintyMs, 0.2);
+
+  const jitteredCfd = regressWatchBeatPoints(makeJitteredPoints(0.18), {
+    bph,
+    beatErrorBasis: 'micro-cfd',
+    beatErrorEpochSpreadMs: 0.15,
+  });
+  assert.ok(jitteredCfd.beatErrorOlsCi95Ms > 0.05, `Expected non-zero OLS CI95, got ${jitteredCfd.beatErrorOlsCi95Ms}`);
+  const expectedTotal = Math.hypot(jitteredCfd.beatErrorStftFloorMs, jitteredCfd.beatErrorOlsCi95Ms, 0.15);
+  assert.ok(
+    Math.abs(jitteredCfd.beatErrorUncertaintyMs - expectedTotal) < 0.015,
+    `Expected quadrature BE uncertainty ~${expectedTotal.toFixed(3)} ms, got ${jitteredCfd.beatErrorUncertaintyMs}`,
+  );
+});
+
+test('PipelineCollator aggregates repeating Micro epochs (passIndex 0..2), prevents flicker during in-progress epochs, and updates Witschi amplitude reactively', () => {
+  const bph = 28800;
+  const T = 3600 / bph; // 125 ms
+  const beatPeriodMs = T * 1000;
+  const actualT = T * (1 - 6.0 / 86400);
+  const pll = makeDummyPll(bph);
+  const collator = new PipelineCollator();
+
+  // Ingest 9 locked blocks spanning t = 0..22.5 s (10 cycles = 2.5 s/block)
+  for (let b = 0; b < 9; b++) {
+    const cStart = b * 10;
+    const cEnd = cStart + 9;
+    const cMid = Math.round(0.5 * (cStart + cEnd));
+    const gridEven = 2 * cMid;
+    const tE = 0.05 + gridEven * actualT;
+    const tO = tE + actualT + 0.0018; // 1.8 ms macro bias
+    collator.ingest([
+      {
+        type: 'stage3-block',
+        block: {
+          blockIdx: b,
+          cStart,
+          cEnd,
+          startTimeSec: cStart * (2 * T),
+          endTimeSec: (cEnd + 1) * (2 * T),
+          state: 'locked',
+          beats: [
+            {
+              blockIdx: b,
+              cStart,
+              cEnd,
+              kalmanPeriodSec: actualT,
+              segmentId: 0,
+              gridIndex: gridEven,
+              parity: 'even',
+              nominalArrivalSec: tE,
+              amplitude: 1,
+              ncc: 0.99,
+            },
+            {
+              blockIdx: b,
+              cStart,
+              cEnd,
+              kalmanPeriodSec: actualT,
+              segmentId: 0,
+              gridIndex: gridEven + 1,
+              parity: 'odd',
+              nominalArrivalSec: tO,
+              amplitude: 1,
+              ncc: 0.99,
+            },
+          ],
+          pllState: pll,
+          stage2ClosedLoopFoldCount: b + 1,
+          kalmanAlignedRowsCount: b,
+          isPartialFlush: false,
+        },
+      },
+    ]);
+  }
+
+  const liftAt270 = amplitudeDegToLiftTimeMs(270, beatPeriodMs, 52)!;
+  const makeClicks = (dtMs: number) => [
+    { onsetPhaseMs: 40, peakPhaseMs: 40.6, relOnsetMs: 0, z: 75 },
+    { onsetPhaseMs: 40 + dtMs * 0.4, peakPhaseMs: 40 + dtMs * 0.4 + 0.6, relOnsetMs: dtMs * 0.4, z: 60 },
+    { onsetPhaseMs: 40 + dtMs, peakPhaseMs: 40 + dtMs + 0.6, relOnsetMs: dtMs, z: 90 },
+  ];
+
+  // Emit 3 independent converged Micro epochs (passIndex = 0, 1, 2) + 1 in-progress low epoch (passIndex = 3)
+  const epochSpecs = [
+    { passIndex: 0, isFinal: true, high: true, t0: 0, t1: 5.0, deltaOddSec: -0.0024, beMs: 0.4, dtMs: liftAt270 },
+    { passIndex: 1, isFinal: true, high: true, t0: 5.0, t1: 10.0, deltaOddSec: -0.00245, beMs: 0.45, dtMs: liftAt270 + 0.1 },
+    { passIndex: 2, isFinal: true, high: true, t0: 10.0, t1: 15.0, deltaOddSec: -0.00235, beMs: 0.35, dtMs: liftAt270 - 0.1 },
+    { passIndex: 3, isFinal: false, high: false, t0: 15.0, t1: 17.5, deltaOddSec: -0.001, beMs: 1.8, dtMs: liftAt270 },
+  ];
+
+  for (const ep of epochSpecs) {
+    const clicks = makeClicks(ep.dtMs);
+    const ev: Stage3MicroEvent = {
+      segmentId: 0,
+      passIndex: ep.passIndex,
+      isFinal: ep.isFinal,
+      snapshot: {
+        segmentId: 0,
+        passIndex: ep.passIndex,
+        isFinal: ep.isFinal,
+        isConverged: ep.isFinal && ep.high,
+        accumulatedBlocks: ep.isFinal ? 2 : 1,
+        accumulatedDurationSec: ep.t1 - ep.t0,
+        startTimeSec: ep.t0,
+        endTimeSec: ep.t1,
+        startCycle: Math.round(ep.t0 / (2 * T)),
+        endCycle: Math.round(ep.t1 / (2 * T)) - 1,
+        cycleCount: ep.isFinal ? 20 : 10,
+        cyclePeriodMs: 2 * beatPeriodMs,
+        beatPeriodMs,
+        profile: new Float64Array(500),
+        baselineSigma: 0.002,
+        evenMacroPhaseMs: 45,
+        oddMacroPhaseMs: 170,
+        evenOnsetPhaseMs: 40,
+        oddOnsetPhaseMs: 165 + ep.beMs,
+        evenBurstSpanMs: ep.dtMs + 0.6,
+        oddBurstSpanMs: ep.dtMs + 0.6,
+        evenClicks: clicks,
+        oddClicks: clicks,
+        evenLiftTimeMs: ep.dtMs,
+        oddLiftTimeMs: ep.dtMs,
+        xcorrSimilarity: 0.96,
+        beatErrorMs: ep.beMs,
+        highConfidence: ep.high,
+        fallbackToCentroid: !ep.high,
+      },
+      segmentShift: { deltaEvenSec: -0.001, deltaOddSec: ep.deltaOddSec },
+      segmentSummary: {
+        highConfidence: ep.high,
+        xcorrSimilarity: 0.96,
+        evenBurstSpanMs: ep.dtMs + 0.6,
+        oddBurstSpanMs: ep.dtMs + 0.6,
+        fallbackToCentroid: !ep.high,
+      },
+    };
+    collator.ingest([{ type: 'stage3-micro', micro: ev }]);
+  }
+
+  const snap52 = collator.project({ resolvedClock: makeNominalClock(), horizonSec: 0, testMode: 'standard', liftAngleDeg: 52 });
+  const snap50 = collator.project({ resolvedClock: makeNominalClock(), horizonSec: 0, testMode: 'standard', liftAngleDeg: 50 });
+  const snapSp1 = collator.project({ resolvedClock: makeNominalClock(), horizonSec: 0, testMode: 'special1', liftAngleDeg: 38 });
+
+  // No flicker back to Macro while passIndex 3 is in progress
+  assert.equal(snap52.stage3.microBeatErrorConfidence, 'high');
+  assert.equal(snap52.stage3.microFallbackToCentroid, false);
+  assert.equal(snap52.stage3.microConvergedEpochCount, 3);
+  assert.equal(snap52.stage3.microInProgressBlocks, 1);
+  assert.ok(snap52.stage3.microEpochBeatErrorSpreadMs > 0, 'Expected non-zero multi-epoch BE spread across 3 epochs');
+
+  // Instant reactive Lift Angle & Test Mode re-projection without re-streaming PCM
+  assert.equal(snap52.stage3.amplitude.status, 'valid');
+  assert.ok(Math.abs(snap52.stage3.amplitude.amplitudeDeg! - 270) < 1.0);
+  assert.equal(snap50.stage3.amplitude.status, 'valid');
+  assert.ok(snap50.stage3.amplitude.amplitudeDeg! < snap52.stage3.amplitude.amplitudeDeg! - 5);
+  assert.equal(snapSp1.stage3.amplitude.status, 'valid');
+  assert.equal(snapSp1.stage3.amplitude.testMode, 'special1');
+  assert.ok(snapSp1.stage3.amplitude.amplitudeDeg! < 210);
+
+  // Stage 4 OLS Drift Rate remains strictly invariant across reactive amplitude / mode projections
+  const fit52 = regressWatchBeatPoints(snap52.stage3, { bph });
+  const fit50 = regressWatchBeatPoints(snap50.stage3, { bph });
+  assert.equal(fit52.driftSecPerDay, fit50.driftSecPerDay);
+  assert.ok(Math.abs(fit52.driftSecPerDay - 6.0) < 0.1);
+  assert.equal(fit52.beatErrorBasis, 'micro-cfd');
+  assert.ok(fit52.beatErrorUncertaintyMs >= STFT_BEAT_ERROR_CFD_FLOOR_MS - 0.005);
 });

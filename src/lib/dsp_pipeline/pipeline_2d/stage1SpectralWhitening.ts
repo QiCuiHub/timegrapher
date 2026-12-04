@@ -1,7 +1,7 @@
 import FFT from 'fft.js';
-import * as consts from './consts';
-import { clamp, roundTo } from './sharedMath';
-import type { SoftSpectralWhiteningOptions, Stage1StreamMeta, Stage1WhiteningInput } from './types';
+import * as consts from '../consts';
+import { clamp, roundTo } from '../sharedMath';
+import type { SoftSpectralWhiteningOptions, Stage1StreamMeta, Stage1WhiteningInput } from '../types';
 
 // ============================================================================
 // STAGE 1: CAUSAL STREAMING SHORT-WINDOW STFT & SOFT SPECTRAL WHITENING

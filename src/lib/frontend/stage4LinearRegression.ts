@@ -15,6 +15,8 @@ import {
   PPM_TO_FRACTION,
   SECONDS_PER_DAY,
   SECONDS_PER_HOUR,
+  STFT_BEAT_ERROR_CENTROID_FLOOR_MS,
+  STFT_BEAT_ERROR_CFD_FLOOR_MS,
   buildWatchBeatDataPointsFromTimestamps,
   clamp,
   computeArrayMedian,
@@ -24,6 +26,7 @@ import {
 import type { WatchBeatDataPoint, WatchBeatPointExtractionResult } from '../dsp_pipeline/main';
 import * as frontendConsts from './consts';
 import type {
+  BeatErrorUncertaintyBasis,
   BeatRegressionSegmentFit,
   ParityModelFit,
   ParityPointSample,
@@ -35,7 +38,7 @@ import type {
 } from './types';
 
 // ============================================================================
-// STAGE 5: CONSENSUS-GATED PARITY-COUPLED OLS TIMEGRAPHER REGRESSION
+// STAGE 4: CONSENSUS-GATED PARITY-COUPLED OLS TIMEGRAPHER REGRESSION
 // ============================================================================
 
 const ZERO_MODEL: ParityModelFit = {
@@ -163,6 +166,39 @@ function fitParityCoupledOls(points: ReadonlyArray<ParityPointSample>, fallbackF
   return summarizeSegmentFits(slope, segmentFits, totalSxx);
 }
 
+/**
+ * Exact Frisch-Waugh-Lovell 95% Student-t CI for the pair-weighted within-segment Beat Error
+ * `sum_g w_g |b_{E,g} - b_{O,g}|`, accounting for the shared global slope `s` across segments.
+ */
+function computeBeatErrorOlsCi95Ms(inlierPoints: ReadonlyArray<ParityPointSample>, sumSqRes: number, df: number, sxx: number): number {
+  if (df < 1 || sumSqRes <= 0) return 0;
+  const bySeg = groupBySegment(inlierPoints);
+
+  const pairs: Array<{ weight: number; nE: number; nO: number; dtMean: number }> = [];
+  let totalWeight = 0;
+  for (const { even, odd } of bySeg.values()) {
+    if (even.length === 0 || odd.length === 0) continue;
+    const w = Math.min(even.length, odd.length);
+    const mTE = even.reduce((s, p) => s + p.arrivalTimeSec, 0) / even.length;
+    const mTO = odd.reduce((s, p) => s + p.arrivalTimeSec, 0) / odd.length;
+    pairs.push({ weight: w, nE: even.length, nO: odd.length, dtMean: mTE - mTO });
+    totalWeight += w;
+  }
+  if (pairs.length === 0 || totalWeight <= 0) return 0;
+
+  let groupMeanVarFactor = 0;
+  let weightedDtMean = 0;
+  for (const p of pairs) {
+    const nw = p.weight / totalWeight;
+    groupMeanVarFactor += nw * nw * (1 / p.nE + 1 / p.nO);
+    weightedDtMean += nw * p.dtMean;
+  }
+  const slopeVarFactor = sxx > EPS_DENOM ? (weightedDtMean * weightedDtMean) / sxx : 0;
+  const residVar = sumSqRes / df;
+  const seBeMs = sqrtPkg(residVar * (groupMeanVarFactor + slopeVarFactor));
+  return studentTQuantile(frontendConsts.STAGE4_CONFIDENCE_T_QUANTILE_P, df) * seBeMs;
+}
+
 function findShortestHalfCenter(values: ReadonlyArray<number>, ref?: number): number {
   const n = values.length;
   if (n <= 1) return values[0] ?? 0;
@@ -229,7 +265,7 @@ function collectCandidateSlopes(
 
   const groupPairs = activeGroups.map((g) => (g.length * (g.length - 1)) / 2);
   const totalPairs = groupPairs.reduce((sum, c) => sum + c, 0);
-  const budget = Math.max(frontendConsts.STAGE5_MIN_PAIR_BUDGET, Math.floor(maxPairSamples));
+  const budget = Math.max(frontendConsts.STAGE4_MIN_PAIR_BUDGET, Math.floor(maxPairSamples));
 
   const pairSlope = (a: ParityPointSample, b: ParityPointSample): number | null => {
     const dt = b.arrivalTimeSec - a.arrivalTimeSec;
@@ -244,7 +280,7 @@ function collectCandidateSlopes(
   }
 
   const rand = uniformPkg.factory(0, 1, {
-    seed: Math.max(1, seed >>> 0 || frontendConsts.DEFAULT_STAGE5_SEED),
+    seed: Math.max(1, seed >>> 0 || frontendConsts.DEFAULT_STAGE4_SEED),
   });
   let running = 0;
   const cumulativeShares = groupPairs.map((c) => {
@@ -278,7 +314,7 @@ function countActiveSegmentParityGroups(points: ReadonlyArray<ParityPointSample>
 function estimateAutoGateThresholdMs(points: ReadonlyArray<ParityPointSample>, candidateSlopes: ReadonlyArray<number>): number {
   const n = points.length;
   const numParams = countActiveSegmentParityGroups(points) + 1;
-  const hIdx = Math.min(n - 1, Math.floor((n + numParams - (n < frontendConsts.STAGE5_LMS_SMALL_N_CUTOFF ? 0 : 2)) / 2));
+  const hIdx = Math.min(n - 1, Math.floor((n + numParams - (n < frontendConsts.STAGE4_LMS_SMALL_N_CUTOFF ? 0 : 2)) / 2));
   const bestOrderRes = candidateSlopes.reduce((best, slope) => {
     const cand = fitInterceptsForSlope(points, slope, findShortestHalfCenter);
     const sortedAbsRes = Float64Array.from(points, (p) =>
@@ -288,13 +324,13 @@ function estimateAutoGateThresholdMs(points: ReadonlyArray<ParityPointSample>, c
     return orderRes < best ? orderRes : best;
   }, Infinity);
 
-  if (!Number.isFinite(bestOrderRes)) return frontendConsts.DEFAULT_STAGE5_INLIER_THRESHOLD_MS;
+  if (!Number.isFinite(bestOrderRes)) return frontendConsts.DEFAULT_STAGE4_INLIER_THRESHOLD_MS;
   const dofScale = n <= numParams + 1 ? 1 : sqrtPkg(n / Math.max(1, n - numParams));
   return roundTo(
     clamp(
-      frontendConsts.STAGE5_AUTO_GATE_SIGMA_MULTIPLIER * MAD_TO_STD_FACTOR * dofScale * bestOrderRes,
-      frontendConsts.STAGE5_AUTO_GATE_MIN_MS,
-      frontendConsts.STAGE5_AUTO_GATE_MAX_MS,
+      frontendConsts.STAGE4_AUTO_GATE_SIGMA_MULTIPLIER * MAD_TO_STD_FACTOR * dofScale * bestOrderRes,
+      frontendConsts.STAGE4_AUTO_GATE_MIN_MS,
+      frontendConsts.STAGE4_AUTO_GATE_MAX_MS,
     ),
     3,
   );
@@ -361,15 +397,31 @@ function runConsensusGateOls(
 }
 
 /**
- * Pure regression on raw beat timestamps or collated Stage 4 beat points using a deterministic
+ * Pure regression on raw beat timestamps or collated Stage 3 beat points using a deterministic
  * LMS/MSAC consensus gate followed by exact within-(segment, parity) fixed-effects OLS on the inliers.
  */
 function runConsensusOlsBeatRegression(
   rawBeats: ReadonlyArray<RawBeatTimestamp>,
   nominalPeriodSec: number,
   bph: number,
-  options: { inlierThresholdMs?: number; maxPairSamples?: number; seed?: number; clockUncertaintyPpm?: number | null } = {},
+  options: {
+    inlierThresholdMs?: number;
+    maxPairSamples?: number;
+    seed?: number;
+    clockUncertaintyPpm?: number | null;
+    beatErrorBasis?: BeatErrorUncertaintyBasis;
+    beatErrorEpochSpreadMs?: number;
+  } = {},
 ): WatchTimegrapherRegressionResult {
+  const beatErrorBasis: BeatErrorUncertaintyBasis = options.beatErrorBasis ?? 'macro-centroid';
+  const beatErrorStftFloorMs = beatErrorBasis === 'micro-cfd' ? STFT_BEAT_ERROR_CFD_FLOOR_MS : STFT_BEAT_ERROR_CENTROID_FLOOR_MS;
+  const beatErrorEpochSpreadMs =
+    typeof options.beatErrorEpochSpreadMs === 'number' &&
+    Number.isFinite(options.beatErrorEpochSpreadMs) &&
+    options.beatErrorEpochSpreadMs > 0
+      ? options.beatErrorEpochSpreadMs
+      : 0;
+
   const n = rawBeats.length;
   if (n < 2) {
     return {
@@ -380,7 +432,12 @@ function runConsensusOlsBeatRegression(
       evenInterceptMs: 0,
       oddInterceptMs: 0,
       beatErrorMs: 0,
-      inlierThresholdMs: options.inlierThresholdMs ?? frontendConsts.DEFAULT_STAGE5_INLIER_THRESHOLD_MS,
+      beatErrorUncertaintyMs: roundTo(Math.hypot(beatErrorStftFloorMs, beatErrorEpochSpreadMs), 2),
+      beatErrorStftFloorMs: roundTo(beatErrorStftFloorMs, 3),
+      beatErrorOlsCi95Ms: 0,
+      beatErrorEpochSpreadMs: roundTo(beatErrorEpochSpreadMs, 3),
+      beatErrorBasis,
+      inlierThresholdMs: options.inlierThresholdMs ?? frontendConsts.DEFAULT_STAGE4_INLIER_THRESHOLD_MS,
       inlierCount: 0,
       outlierCount: 0,
       totalBeats: n,
@@ -404,11 +461,11 @@ function runConsensusOlsBeatRegression(
         arrivalTimeSec: b.arrivalTimeSec,
         nominalTimeSec: b.nominalTimeSec as number,
         phaseDeviationMs: b.phaseDeviationMs as number,
-        peakAmplitude: b.peakAmplitude ?? frontendConsts.STAGE5_DEFAULT_PEAK_AMPLITUDE,
+        peakAmplitude: b.peakAmplitude ?? frontendConsts.STAGE4_DEFAULT_PEAK_AMPLITUDE,
       }))
     : buildWatchBeatDataPointsFromTimestamps(
         rawBeats.map((b) => b.arrivalTimeSec),
-        rawBeats.map((b) => b.peakAmplitude ?? frontendConsts.STAGE5_DEFAULT_PEAK_AMPLITUDE),
+        rawBeats.map((b) => b.peakAmplitude ?? frontendConsts.STAGE4_DEFAULT_PEAK_AMPLITUDE),
         nominalPeriodSec,
         segmentIds,
         gridIndices,
@@ -419,8 +476,8 @@ function runConsensusOlsBeatRegression(
   const candidateSlopes = collectCandidateSlopes(
     normalizedPoints,
     unfilteredOls.slopeMsPerSec,
-    options.maxPairSamples ?? frontendConsts.DEFAULT_STAGE5_MAX_PAIR_SAMPLES,
-    options.seed ?? frontendConsts.DEFAULT_STAGE5_SEED,
+    options.maxPairSamples ?? frontendConsts.DEFAULT_STAGE4_MAX_PAIR_SAMPLES,
+    options.seed ?? frontendConsts.DEFAULT_STAGE4_SEED,
   );
   const inlierThresholdMs =
     options.inlierThresholdMs !== undefined && options.inlierThresholdMs > 0
@@ -457,7 +514,7 @@ function runConsensusOlsBeatRegression(
   const inlierJitterRmsMs = inlierCount > 0 ? sqrtPkg(sumSqRes / inlierCount) : computeArrayMedian(allAbsRes) * MAD_TO_STD_FACTOR;
   const watchCi95SecPerDay =
     df >= 1 && sxx > EPS_DENOM
-      ? studentTQuantile(frontendConsts.STAGE5_CONFIDENCE_T_QUANTILE_P, df) *
+      ? studentTQuantile(frontendConsts.STAGE4_CONFIDENCE_T_QUANTILE_P, df) *
         (sqrtPkg(sumSqRes / df) / sqrtPkg(sxx)) *
         MS_PER_SEC_TO_SEC_PER_DAY
       : 0;
@@ -467,6 +524,10 @@ function runConsensusOlsBeatRegression(
       : 0;
   const clockCi95SecPerDay = NORMAL_CONFIDENCE_95_Z * clockSePpm * PPM_TO_FRACTION * SECONDS_PER_DAY;
   const confidence95SecPerDay = watchCi95SecPerDay > 0 ? roundTo(sqrtPkg(watchCi95SecPerDay ** 2 + clockCi95SecPerDay ** 2), 2) : 0;
+
+  // Beat Error total uncertainty: quadrature combination of locked 2.5 ms STFT floor + multi-epoch spread + OLS parity-intercept CI
+  const beatErrorOlsCi95Ms = computeBeatErrorOlsCi95Ms(inlierPoints, sumSqRes, df, sxx);
+  const beatErrorUncertaintyMs = roundTo(sqrtPkg(beatErrorStftFloorMs ** 2 + beatErrorEpochSpreadMs ** 2 + beatErrorOlsCi95Ms ** 2), 2);
 
   const segBuckets = new Map<number, { start: number; end: number; inliers: number }>();
   for (const { p, isInlier } of evaluated) {
@@ -504,6 +565,11 @@ function runConsensusOlsBeatRegression(
     evenInterceptMs: roundTo(finalModel.evenInterceptMs, 4),
     oddInterceptMs: roundTo(finalModel.oddInterceptMs, 4),
     beatErrorMs: roundTo(finalModel.beatErrorMs, 3),
+    beatErrorUncertaintyMs,
+    beatErrorStftFloorMs: roundTo(beatErrorStftFloorMs, 3),
+    beatErrorOlsCi95Ms: roundTo(beatErrorOlsCi95Ms, 3),
+    beatErrorEpochSpreadMs: roundTo(beatErrorEpochSpreadMs, 3),
+    beatErrorBasis,
     inlierThresholdMs: roundTo(inlierThresholdMs, 3),
     inlierCount,
     outlierCount: n - inlierCount,
@@ -516,7 +582,7 @@ function runConsensusOlsBeatRegression(
   };
 }
 
-/** STAGE 5: Pure Linear Regression on Watch Beat Data Points. */
+/** STAGE 4: Pure Linear Regression on Watch Beat Data Points. */
 export function regressWatchBeatPoints(
   extractionOrPoints: WatchBeatPointExtractionResult | ReadonlyArray<WatchBeatDataPoint | RawBeatTimestamp>,
   options: WatchTimegrapherRegressionOptions = {},
@@ -524,5 +590,12 @@ export function regressWatchBeatPoints(
   const extractionObj = Array.isArray(extractionOrPoints) ? null : (extractionOrPoints as WatchBeatPointExtractionResult);
   const bph = sanitizeWatchBph(options.bph ?? extractionObj?.bph) || DEFAULT_WATCH_BPH;
   const rawPoints = extractionObj ? extractionObj.points : (extractionOrPoints as ReadonlyArray<WatchBeatDataPoint | RawBeatTimestamp>);
-  return runConsensusOlsBeatRegression(rawPoints, extractionObj?.nominalBeatIntervalSec ?? SECONDS_PER_HOUR / bph, bph, options);
+  const beatErrorBasis: BeatErrorUncertaintyBasis =
+    options.beatErrorBasis ?? (extractionObj?.microBeatErrorConfidence === 'high' ? 'micro-cfd' : 'macro-centroid');
+  const beatErrorEpochSpreadMs = options.beatErrorEpochSpreadMs ?? extractionObj?.microEpochBeatErrorSpreadMs ?? 0;
+  return runConsensusOlsBeatRegression(rawPoints, extractionObj?.nominalBeatIntervalSec ?? SECONDS_PER_HOUR / bph, bph, {
+    ...options,
+    beatErrorBasis,
+    beatErrorEpochSpreadMs,
+  });
 }

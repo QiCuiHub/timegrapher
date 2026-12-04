@@ -287,12 +287,11 @@ export const SubEpochFoldingPanel: React.FC<SubEpochFoldingPanelProps> = ({
               }}
               className="px-2 py-1 text-xs font-mono bg-white border border-slate-300 rounded text-slate-800 focus:outline-none focus:border-cyan-600 cursor-pointer"
             >
-              <option value="18000">18,000 BPH (200.0 ms)</option>
-              <option value="19800">19,800 BPH (181.8 ms)</option>
-              <option value="21600">21,600 BPH (166.7 ms)</option>
-              <option value="25200">25,200 BPH (142.9 ms)</option>
-              <option value="28800">28,800 BPH (125.0 ms)</option>
-              <option value="36000">36,000 BPH (100.0 ms)</option>
+              {COMMON_WATCH_BPH_PRESETS.map((preset) => (
+                <option key={preset} value={String(preset)}>
+                  {preset.toLocaleString()} BPH ({(3600000 / preset).toFixed(1)} ms)
+                </option>
+              ))}
               {!COMMON_WATCH_BPH_PRESETS.includes(activeBph as (typeof COMMON_WATCH_BPH_PRESETS)[number]) && (
                 <option value="custom">{activeBph} BPH</option>
               )}

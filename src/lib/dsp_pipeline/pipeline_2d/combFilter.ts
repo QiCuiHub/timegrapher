@@ -1,4 +1,4 @@
-import * as consts from './consts';
+import * as consts from '../consts';
 import {
   clamp,
   computeArrayMedian,
@@ -8,8 +8,8 @@ import {
   sampleCatmullRom,
   sampleLinearCircular,
   toSnrDb,
-} from './sharedMath';
-import type { HarmonicCombCancellationOptions, HarmonicCombCancellationResult, HarmonicCombParams, StationaryCombModel } from './types';
+} from '../sharedMath';
+import type { HarmonicCombCancellationOptions, HarmonicCombCancellationResult, HarmonicCombParams, StationaryCombModel } from '../types';
 
 const floor = Math.floor;
 const round = Math.round;
@@ -402,18 +402,37 @@ export function extractCombMedianForHarmonics(inputProfile: ArrayLike<number>, h
   for (const rawM of harmonics) {
     const m = round(rawM);
     if (m < consts.STAGE2_COMB_PARAM_BOUNDS.minHarmonic.min || m > consts.STAGE2_COMB_PARAM_BOUNDS.maxHarmonicMax) continue;
+    const Lm = nBins / m;
+    if (Lm < MIN_SUBPERIOD_BINS) continue;
 
     const { floor: curMed, sigma: curSigma } = estimateQuietFloor(work, devsScratch);
     for (let p = 0; p < nBins; p++) {
       excess[p] = Math.max(0, work[p] - curMed);
     }
 
-    const cand = foldHarmonicOrderStats(m, excess, teethScratch, sampleDevsScratch);
-    if (!cand || cand.score < Math.max(KNOWN_HARMONIC_MIN_Z * cand.sigmaCm, KNOWN_HARMONIC_MIN_Z * curSigma)) {
+    // 2x oversampled sub-phase grid + Catmull-Rom reconstruction prevents linear-interpolation
+    // chord errors (+/-0.3 on steep 4.0-tall comb flanks) from leaving positive shoulder ridges
+    // and negative foot craters during unbiased `-cMed` subtraction.
+    const Um = Math.max(MIN_SUBPERIOD_BINS, round(Lm * 2));
+    const dropWatchPeaks = m === 3 ? 1 : 2;
+    const effKeep = Math.max(2, m - dropWatchPeaks);
+    const cm = new Float64Array(Um);
+    for (let u = 0; u < Um; u++) {
+      const p0 = (u / Um) * Lm;
+      for (let j = 0; j < m; j++) {
+        teethScratch[j] = sampleCatmullRom(excess, p0 + j * Lm, true, true);
+      }
+      const kept = teethScratch.subarray(0, m).sort().subarray(0, effKeep);
+      cm[u] = computeArrayMedian(kept);
+    }
+
+    const { floor: baseCm, sigma: sigmaCm } = estimateQuietFloor(cm);
+    const peakU = findPeakBin(cm, 0).bin;
+    const score = Math.max(0, cm[peakU] - baseCm);
+    if (score < Math.max(KNOWN_HARMONIC_MIN_Z * sigmaCm, KNOWN_HARMONIC_MIN_Z * curSigma)) {
       continue;
     }
 
-    const { Lm, Um, cm, baseCm, sigmaCm } = cand;
     const floorGate = baseCm + ACTIVE_TOOTH_FLOOR_SIGMA * Math.max(sigmaCm, curSigma);
     const cMedSub = new Float64Array(Um);
     for (let u = 0; u < Um; u++) {
@@ -423,7 +442,7 @@ export function extractCombMedianForHarmonics(inputProfile: ArrayLike<number>, h
     }
 
     for (let p = 0; p < nBins; p++) {
-      const cMed = sampleLinearCircular(cMedSub, (p * Um) / Lm);
+      const cMed = sampleCatmullRom(cMedSub, (p * Um) / Lm, true, true);
       if (cMed > 0) {
         combTemplate[p] += cMed;
         work[p] -= cMed;

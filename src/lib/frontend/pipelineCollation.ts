@@ -1,6 +1,8 @@
 import kalmanFilterPkg from 'kalman-filter';
+import studentTQuantile from '@stdlib/stats-base-dists-t-quantile';
 import { bphToTickPeriodMs, sanitizeWatchBph } from '../watchBph';
 import {
+  DEFAULT_LIFT_ANGLE_DEG,
   DEFAULT_RADON_BOOTSTRAP_BEATS,
   DEFAULT_SAMPLE_RATE_HZ,
   DEFAULT_STAGE1_FMAX_HZ,
@@ -10,9 +12,10 @@ import {
   DEFAULT_STAGE2_FALLBACK_TICK_PERIOD_MS,
   DEFAULT_STAGE2_FOLD_RATE_HZ,
   DEFAULT_STAGE2_PEAK_CORRIDOR_MS,
-  DEFAULT_STAGE4_INIT_RATE_STD_S_PER_DAY,
+  DEFAULT_STAGE3_INIT_RATE_STD_S_PER_DAY,
   DEFAULT_WATCH_BPH,
   DEFAULT_WHITENING_GAMMA,
+  DEFAULT_WITSCHI_TEST_MODE,
   MAD_TO_STD_FACTOR,
   MS_PER_SEC,
   PPM_TO_FRACTION,
@@ -22,19 +25,22 @@ import {
   clamp,
   computeArrayMedian,
   computeMadSigma,
+  computeWitschiAmplitude,
   deriveCombMaxHarmonic,
   makeInitialKalmanCovariance,
   roundTo,
+  sanitizeLiftAngleDeg,
 } from '../dsp_pipeline/main';
 import type {
   BeatLockTimelineSegment,
   MicroBeatErrorConfidence,
+  MicroConfidenceGateStatus,
   MicroOnsetFoldSnapshot,
   PipelineStreamEvent,
   ResolvedBufferSampleClock,
   Stage1StreamMeta,
   Stage2FoldEvent,
-  Stage4BlockEvent,
+  Stage3BlockEvent,
   StreamPipelineConfig,
   StreamedMacroBeat,
   StreamedUnfoldedBeat,
@@ -42,9 +48,15 @@ import type {
   TimegrapherPllState,
   WatchBeatDataPoint,
   WatchBeatPointExtractionResult,
+  WitschiTestMode,
 } from '../dsp_pipeline/main';
-import { MAX_COLLATED_MICRO_SNAPSHOTS, MAX_COLLATED_SESSION_BEATS, MAX_COLLATED_UNFOLDED_BEATS } from './consts';
-import type { CollatedPipelineSnapshot } from './types';
+import {
+  MAX_COLLATED_MICRO_SNAPSHOTS,
+  MAX_COLLATED_SESSION_BEATS,
+  MAX_COLLATED_UNFOLDED_BEATS,
+  STAGE4_CONFIDENCE_T_QUANTILE_P,
+} from './consts';
+import type { CollatedPipelineSnapshot, SegmentOnsetShift } from './types';
 
 const { State } = kalmanFilterPkg;
 
@@ -59,16 +71,26 @@ interface CollatedBlockRecord {
 interface CollatedMicroPassRecord {
   key: string;
   segmentId: number;
-  snapshot: MicroOnsetFoldSnapshot;
-}
-
-interface SegmentMicroAgg {
+  passIndex: number;
+  isFinal: boolean;
   deltaEvenSec: number;
   deltaOddSec: number;
   highConfidence: boolean;
+  fallbackToCentroid: boolean;
   xcorrSimilarity: number;
   evenBurstSpanMs: number;
   oddBurstSpanMs: number;
+  gates: MicroConfidenceGateStatus | null;
+  snapshot: MicroOnsetFoldSnapshot;
+}
+
+interface SegmentWindowMicroSelection {
+  deltaEvenSec: number;
+  deltaOddSec: number;
+  activeHighPasses: CollatedMicroPassRecord[];
+  displayPasses: CollatedMicroPassRecord[];
+  inProgressBlocks: number;
+  latestPass: CollatedMicroPassRecord;
 }
 
 export interface PipelineCollationProjectionOptions {
@@ -82,6 +104,10 @@ export interface PipelineCollationProjectionOptions {
    * macro beat so short metric windows (e.g. 10s) remain stable between M-beat block arrivals.
    */
   anchorToLatestBeat?: boolean;
+  /** Active Witschi escapement test mode for reactive amplitude evaluation (default 'standard') */
+  testMode?: WitschiTestMode;
+  /** Active Witschi lift angle in degrees for reactive amplitude evaluation (default 52.0) */
+  liftAngleDeg?: number;
   /** Active UI settings used for clean standby defaults before the first block arrives */
   fallbackConfig?: Partial<StreamPipelineConfig>;
 }
@@ -91,10 +117,11 @@ export interface PipelineCollationProjectionOptions {
  *
  * Consumes source-blind `PipelineStreamEvent` packets streamed out of `TimegrapherStreamProcessor`
  * and owns all frontend-side concerns:
- * - Collating streamed Stage 1 meta, Stage 2 folds, Stage 4 blocks/beats, and Micro 3x passes.
+ * - Collating streamed Stage 1 meta, Stage 2 folds, Stage 3 blocks/beats, and repeating Micro epochs.
  * - Applying Stage 0 wall-clock scaling (`t_cal = t_nom / (1 + appliedDriftPpm * 1e-6)`) dynamically.
- * - Applying per-segment Micro 3x parity onset shifts non-destructively (rate-invariant).
- * - Filtering and re-centering points over a selectable rolling horizon (`15s / 30s / 60s / 120s / Full`).
+ * - Aggregating per-segment window consensus Micro onset shifts (applied uniformly per segment so
+ *   Stage 4 OLS Drift Rate remains strictly invariant while Beat Error & Amplitude track live epochs).
+ * - Evaluating Witschi Amplitude reactively from lift angle + test mode with zero lock loss.
  */
 export class PipelineCollator {
   private stage1Meta: Stage1StreamMeta | null = null;
@@ -106,7 +133,6 @@ export class PipelineCollator {
   private kalmanAlignedRowsCount = 0;
   private microPasses: CollatedMicroPassRecord[] = [];
   private microPassIndexByKey = new Map<string, number>();
-  private segmentMicroMap = new Map<number, SegmentMicroAgg>();
   private unfoldedBeats: StreamedUnfoldedBeat[] = [];
   private unfoldedBeatCycles = new Set<number>();
   private totalSessionBeatsCount = 0;
@@ -121,7 +147,6 @@ export class PipelineCollator {
     this.kalmanAlignedRowsCount = 0;
     this.microPasses = [];
     this.microPassIndexByKey.clear();
-    this.segmentMicroMap.clear();
     this.unfoldedBeats = [];
     this.unfoldedBeatCycles.clear();
     this.totalSessionBeatsCount = 0;
@@ -162,7 +187,6 @@ export class PipelineCollator {
         }
         case 'stage2-fold': {
           const incoming = ev.fold;
-          // Preserve a crisp full M-beat Stage 2 display fold over tiny < 50% flushed trailing tails
           if (incoming.isPartialFlush && this.latestStage2Fold && !this.latestStage2Fold.isPartialFlush) {
             this.latestStage2Fold = {
               ...this.latestStage2Fold,
@@ -176,20 +200,35 @@ export class PipelineCollator {
           changed = true;
           break;
         }
-        case 'stage4-block': {
-          this.ingestStage4Block(ev.block);
+        case 'stage3-block': {
+          this.ingestStage3Block(ev.block);
           changed = true;
           break;
         }
-        case 'stage4-micro': {
+        case 'stage3-micro': {
           const m = ev.micro;
           const key = `${m.segmentId}:${m.passIndex}`;
           const existingIdx = this.microPassIndexByKey.get(key);
+          const fallbackToCentroid =
+            m.segmentSummary.fallbackToCentroid ?? m.snapshot.fallbackToCentroid ?? !m.segmentSummary.highConfidence;
+          const highConfidence = m.segmentSummary.highConfidence && m.snapshot.highConfidence && !fallbackToCentroid;
+
           const rec: CollatedMicroPassRecord = {
             key,
             segmentId: m.segmentId,
-            snapshot: m.snapshot,
+            passIndex: m.passIndex,
+            isFinal: m.isFinal,
+            deltaEvenSec: highConfidence ? m.segmentShift.deltaEvenSec : 0,
+            deltaOddSec: highConfidence ? m.segmentShift.deltaOddSec : 0,
+            highConfidence,
+            fallbackToCentroid,
+            xcorrSimilarity: m.segmentSummary.xcorrSimilarity,
+            evenBurstSpanMs: m.segmentSummary.evenBurstSpanMs,
+            oddBurstSpanMs: m.segmentSummary.oddBurstSpanMs,
+            gates: m.segmentSummary.gates ?? m.snapshot.gates ?? null,
+            snapshot: { ...m.snapshot, passIndex: m.passIndex, isFinal: m.isFinal },
           };
+
           if (existingIdx !== undefined) {
             this.microPasses[existingIdx] = rec;
           } else {
@@ -204,14 +243,6 @@ export class PipelineCollator {
               }
             }
           }
-          this.segmentMicroMap.set(m.segmentId, {
-            deltaEvenSec: m.segmentShift.deltaEvenSec,
-            deltaOddSec: m.segmentShift.deltaOddSec,
-            highConfidence: m.segmentSummary.highConfidence,
-            xcorrSimilarity: m.segmentSummary.xcorrSimilarity,
-            evenBurstSpanMs: m.segmentSummary.evenBurstSpanMs,
-            oddBurstSpanMs: m.segmentSummary.oddBurstSpanMs,
-          });
           changed = true;
           break;
         }
@@ -246,7 +277,7 @@ export class PipelineCollator {
     }
   }
 
-  private ingestStage4Block(block: Stage4BlockEvent): void {
+  private ingestStage3Block(block: Stage3BlockEvent): void {
     this.blocks.push({
       blockIdx: block.blockIdx,
       startTimeSec: block.startTimeSec,
@@ -265,7 +296,6 @@ export class PipelineCollator {
       }
     }
 
-    // Cap block timeline records alongside beat cap for multi-hour runs
     const maxBlocks = MAX_COLLATED_SESSION_BEATS;
     if (this.blocks.length > maxBlocks) {
       this.blocks.splice(0, this.blocks.length - maxBlocks);
@@ -277,11 +307,81 @@ export class PipelineCollator {
   }
 
   /**
-   * Projects the current collated session into UI-ready Stages 1, 2, and 4 snapshots,
-   * applying Stage 0 clock scaling, non-destructive Micro 3x onset shifts, and rolling horizon windowing.
+   * Resolves per-segment Micro epoch consensus for the active metric window `[windowStartSec, windowEndSec]`.
+   * Applies one single constant `(deltaEvenSec, deltaOddSec)` per segment across the projected window
+   * so Stage 4 OLS Drift Rate remains strictly invariant while Beat Error & Amplitude track live epochs.
+   */
+  private resolveSegmentMicroSelections(
+    windowMode: 'rolling' | 'last-lock',
+    windowStartSec: number,
+    invSlope: number,
+    cyclePeriodSec: number,
+  ): Map<number, SegmentWindowMicroSelection> {
+    const bySeg = new Map<number, CollatedMicroPassRecord[]>();
+    for (const rec of this.microPasses) {
+      let list = bySeg.get(rec.segmentId);
+      if (!list) {
+        list = [];
+        bySeg.set(rec.segmentId, list);
+      }
+      list.push(rec);
+    }
+
+    const selections = new Map<number, SegmentWindowMicroSelection>();
+    for (const [segId, list] of bySeg) {
+      list.sort((a, b) => a.passIndex - b.passIndex);
+      const finalAll = list.filter((p) => p.isFinal);
+      const finalHigh = finalAll.filter((p) => p.highConfidence);
+      const inProgress = list.filter((p) => !p.isFinal);
+      const latestInProgress = inProgress.length > 0 ? inProgress[inProgress.length - 1] : null;
+      const inProgressBlocks = latestInProgress ? (latestInProgress.snapshot.accumulatedBlocks ?? 0) : 0;
+
+      // Display finalized passes when any exist; otherwise display live accumulating pass #0
+      const displayPasses = finalAll.length > 0 ? finalAll : list;
+      const latestPass = displayPasses[displayPasses.length - 1];
+
+      // High-confidence epoch pool: prefer finalized HIGH epochs; fall back to interim HIGH if none finalized yet
+      const highPool = finalHigh.length > 0 ? finalHigh : inProgress.filter((p) => p.highConfidence);
+
+      let activeHighPasses: CollatedMicroPassRecord[] = [];
+      let deltaEvenSec = 0;
+      let deltaOddSec = 0;
+
+      if (highPool.length > 0) {
+        if (windowMode === 'last-lock' || windowStartSec <= 0) {
+          activeHighPasses = highPool;
+        } else {
+          const overlapping = highPool.filter((p) => {
+            const epEndNom = p.snapshot.endTimeSec ?? (p.snapshot.endCycle + 1) * cyclePeriodSec;
+            return epEndNom * invSlope >= windowStartSec - 1e-6;
+          });
+          activeHighPasses = overlapping.length > 0 ? overlapping : [highPool[highPool.length - 1]];
+        }
+        deltaEvenSec = computeArrayMedian(Float64Array.from(activeHighPasses, (p) => p.deltaEvenSec));
+        deltaOddSec = computeArrayMedian(Float64Array.from(activeHighPasses, (p) => p.deltaOddSec));
+      }
+
+      selections.set(segId, {
+        deltaEvenSec,
+        deltaOddSec,
+        activeHighPasses,
+        displayPasses,
+        inProgressBlocks: finalAll.length > 0 ? inProgressBlocks : 0,
+        latestPass,
+      });
+    }
+
+    return selections;
+  }
+
+  /**
+   * Projects the current collated session into UI-ready Stages 1, 2, and 3 snapshots,
+   * applying Stage 0 clock scaling, window-consensus repeating Micro shifts, and Witschi amplitude evaluation.
    */
   public project(options: PipelineCollationProjectionOptions): CollatedPipelineSnapshot {
     const { resolvedClock, fallbackConfig } = options;
+    const testMode: WitschiTestMode = options.testMode ?? DEFAULT_WITSCHI_TEST_MODE;
+    const liftAngleDeg = sanitizeLiftAngleDeg(options.liftAngleDeg ?? DEFAULT_LIFT_ANGLE_DEG, testMode);
     const horizonSec =
       options.horizonSec !== undefined && Number.isFinite(options.horizonSec) && options.horizonSec > 0 ? options.horizonSec : 0;
     const effectiveSlope = 1 + resolvedClock.appliedDriftPpm * PPM_TO_FRACTION;
@@ -368,9 +468,24 @@ export class PipelineCollator {
           radonRateSPerDay: 0,
         };
 
-    // --- Calibrated Beat Projection + Non-Destructive Micro Shifts + Horizon Filtering ---
+    // --- Preliminary Window Bounds for Repeating Micro-Epoch Filtering ---
+    const windowMode = options.windowMode ?? 'rolling';
+    const latestLockSegmentId = this.beats.length > 0 ? this.beats[this.beats.length - 1].segmentId : null;
+    const latestBlock = this.blocks.length > 0 ? this.blocks[this.blocks.length - 1] : null;
+    const isCurrentlyLocked = latestBlock?.state === 'locked';
+    const rawMaxBeatCalSec = this.beats.length > 0 ? this.beats[this.beats.length - 1].nominalArrivalSec * invSlope : 0;
+    const prelimElapsedSec = Math.max(calibratedDurationSec, rawMaxBeatCalSec);
+    const prelimAnchorEndSec =
+      options.anchorToLatestBeat && isCurrentlyLocked && this.beats.length > 0 ? rawMaxBeatCalSec : prelimElapsedSec;
+    const prelimWindowStartSec =
+      windowMode === 'rolling' && horizonSec > 0 && prelimAnchorEndSec > horizonSec ? prelimAnchorEndSec - horizonSec : 0;
+
+    // Resolve window-aligned Micro epoch consensus per segment
+    const segmentMicroSelections = this.resolveSegmentMicroSelections(windowMode, prelimWindowStartSec, invSlope, cyclePeriodSec);
+
+    // --- Calibrated Beat Projection + Uniform Window Consensus Micro Shifts + Horizon Filtering ---
     const calibratedBeats = this.beats.map((b) => {
-      const segMicro = this.segmentMicroMap.get(b.segmentId);
+      const segMicro = segmentMicroSelections.get(b.segmentId);
       const shiftSec = segMicro ? (b.parity === 'even' ? segMicro.deltaEvenSec : segMicro.deltaOddSec) : 0;
       const arrivalCalSec = (b.nominalArrivalSec + shiftSec) * invSlope;
       return { beat: b, arrivalCalSec };
@@ -378,10 +493,6 @@ export class PipelineCollator {
 
     const maxBeatCalSec = calibratedBeats.length > 0 ? calibratedBeats[calibratedBeats.length - 1].arrivalCalSec : 0;
     const elapsedSec = Math.max(calibratedDurationSec, maxBeatCalSec);
-
-    const latestLockSegmentId = calibratedBeats.length > 0 ? calibratedBeats[calibratedBeats.length - 1].beat.segmentId : null;
-    const latestBlock = this.blocks.length > 0 ? this.blocks[this.blocks.length - 1] : null;
-    const isCurrentlyLocked = latestBlock?.state === 'locked';
 
     let lastLockStartSec = 0;
     let lastLockEndSec = 0;
@@ -414,7 +525,6 @@ export class PipelineCollator {
       lastLockDurationSec = Math.max(0, effectiveLockEnd - lastLockStartSec);
     }
 
-    const windowMode = options.windowMode ?? 'rolling';
     let windowStartSec = 0;
     let visibleBeats: typeof calibratedBeats;
 
@@ -453,12 +563,17 @@ export class PipelineCollator {
       numPts > 0 && totalTimelineDurationSec > 0 ? roundTo(clamp(lockedDurationSec / totalTimelineDurationSec, 0, 1), 4) : 0;
     const lockAcquisitionTimeSec = numPts > 0 ? roundTo(points[0].arrivalTimeSec, 3) : null;
 
-    // --- Micro 3x Super-Fold Summary ---
+    // --- Stage 3 Repeating Micro-Epoch Summary & Amplitude Evaluation ---
     const visibleSegmentIds = new Set(visibleBeats.map((v) => v.beat.segmentId));
-    const microSuperFolds: MicroOnsetFoldSnapshot[] = this.microPasses
-      .filter((rec) => visibleSegmentIds.size === 0 || visibleSegmentIds.has(rec.segmentId))
-      .map((rec) => rec.snapshot);
-    const allMicroFolds = microSuperFolds.length > 0 ? microSuperFolds : this.microPasses.map((r) => r.snapshot);
+    const chosenSegSelections = [...segmentMicroSelections.entries()]
+      .filter(([segId]) => visibleSegmentIds.size === 0 || visibleSegmentIds.has(segId))
+      .map(([, sel]) => sel);
+    const effectiveSegSelections = chosenSegSelections.length > 0 ? chosenSegSelections : [...segmentMicroSelections.values()];
+
+    const allDisplayPasses = effectiveSegSelections.flatMap((s) => s.displayPasses);
+    const allMicroFolds: MicroOnsetFoldSnapshot[] = allDisplayPasses.map((p) => p.snapshot);
+    const activeHighPasses = effectiveSegSelections.flatMap((s) => s.activeHighPasses);
+    const activeHighSnapshots = activeHighPasses.map((p) => p.snapshot);
 
     const lastSegId =
       visibleBeats.length > 0
@@ -466,34 +581,64 @@ export class PipelineCollator {
         : this.beats.length > 0
           ? this.beats[this.beats.length - 1].segmentId
           : -1;
-    const lastSegMicro = lastSegId >= 0 ? this.segmentMicroMap.get(lastSegId) : undefined;
+    const lastSegSelection = lastSegId >= 0 ? segmentMicroSelections.get(lastSegId) : undefined;
 
-    const microOnsetActive = allMicroFolds.length > 0 && this.segmentMicroMap.size > 0;
-    const activeSegAggs = [...this.segmentMicroMap.entries()]
-      .filter(([segId]) => visibleSegmentIds.size === 0 || visibleSegmentIds.has(segId))
-      .map(([, agg]) => agg);
-    const chosenAggs = activeSegAggs.length > 0 ? activeSegAggs : [...this.segmentMicroMap.values()];
+    const microOnsetActive = allMicroFolds.length > 0 && segmentMicroSelections.size > 0;
+    const microConvergedEpochCount = activeHighPasses.length;
+    const microInProgressBlocks = lastSegSelection?.inProgressBlocks ?? 0;
 
     let microBeatErrorConfidence: MicroBeatErrorConfidence = 'none';
     let microXcorrSimilarity = 0;
     let evenBurstSpanMs = 0;
     let oddBurstSpanMs = 0;
+    let microEpochBeatErrorSpreadMs = 0;
 
-    if (microOnsetActive && chosenAggs.length > 0) {
-      microBeatErrorConfidence = chosenAggs.some((a) => a.highConfidence) ? 'high' : 'low';
-      microXcorrSimilarity = roundTo(computeArrayMedian(Float64Array.from(chosenAggs, (a) => a.xcorrSimilarity)), 4);
-      evenBurstSpanMs = roundTo(computeArrayMedian(Float64Array.from(chosenAggs, (a) => a.evenBurstSpanMs)), 2);
-      oddBurstSpanMs = roundTo(computeArrayMedian(Float64Array.from(chosenAggs, (a) => a.oddBurstSpanMs)), 2);
+    if (microOnsetActive) {
+      const summarySource = activeHighPasses.length > 0 ? activeHighPasses : allDisplayPasses;
+      microBeatErrorConfidence = activeHighPasses.length > 0 ? 'high' : 'low';
+      microXcorrSimilarity = roundTo(computeArrayMedian(Float64Array.from(summarySource, (a) => a.xcorrSimilarity)), 4);
+      evenBurstSpanMs = roundTo(computeArrayMedian(Float64Array.from(summarySource, (a) => a.evenBurstSpanMs)), 2);
+      oddBurstSpanMs = roundTo(computeArrayMedian(Float64Array.from(summarySource, (a) => a.oddBurstSpanMs)), 2);
+
+      // Empirical Beat Error uncertainty across converged epochs:
+      // - K >= 2 independent epochs: Student-t 95% SE of epoch beat errors
+      // - K == 1 epoch: split-half discrepancy |BE_A - BE_B| from Gate 1
+      if (activeHighPasses.length >= 2) {
+        const k = activeHighPasses.length;
+        const bes = activeHighPasses.map((p) => p.snapshot.beatErrorMs);
+        const mean = bes.reduce((s, v) => s + v, 0) / k;
+        const sumSq = bes.reduce((s, v) => s + (v - mean) ** 2, 0);
+        const sampleStd = Math.sqrt(sumSq / (k - 1));
+        const tCrit = studentTQuantile(STAGE4_CONFIDENCE_T_QUANTILE_P, k - 1);
+        microEpochBeatErrorSpreadMs = roundTo(tCrit * (sampleStd / Math.sqrt(k)), 4);
+      } else if (activeHighPasses.length === 1) {
+        const dBe = activeHighPasses[0].gates?.splitHalfBeatErrorDiffMs;
+        if (dBe !== undefined && Number.isFinite(dBe) && dBe < 50) {
+          microEpochBeatErrorSpreadMs = roundTo(dBe, 4);
+        }
+      }
     }
 
+    // Prefer the latest converged epoch of the current segment as representative fold
     let microRepresentativeFold: MicroOnsetFoldSnapshot | null = null;
     if (allMicroFolds.length > 0) {
       microRepresentativeFold = allMicroFolds.reduce((best, cand) => {
         const score = (f: MicroOnsetFoldSnapshot) =>
-          (f.segmentId === lastSegId ? 1e6 : 0) + (f.highConfidence ? 1e4 : 0) + f.cycleCount * 10 + f.xcorrSimilarity;
+          (f.segmentId === lastSegId ? 1e7 : 0) +
+          (f.highConfidence ? 1e5 : 0) +
+          (f.passIndex ?? 0) * 1000 +
+          f.cycleCount * 10 +
+          f.xcorrSimilarity;
         return score(cand) >= score(best) ? cand : best;
       });
     }
+
+    // Reactive Witschi Amplitude & 2.5 ms STFT floor evaluation
+    const amplitude = computeWitschiAmplitude({
+      epochs: activeHighSnapshots.length > 0 ? activeHighSnapshots : allMicroFolds,
+      testMode,
+      liftAngleDeg,
+    });
 
     // --- Calibrated PLL State Snapshot ---
     const basePll: TimegrapherPllState =
@@ -507,7 +652,7 @@ export class PipelineCollator {
         kalmanParityOffsetSec: 0,
         kalmanState: new State({
           mean: [[0], [nominalBeatIntervalSec], [0]],
-          covariance: makeInitialKalmanCovariance(nominalBeatIntervalSec * (DEFAULT_STAGE4_INIT_RATE_STD_S_PER_DAY / SECONDS_PER_DAY)),
+          covariance: makeInitialKalmanCovariance(nominalBeatIntervalSec * (DEFAULT_STAGE3_INIT_RATE_STD_S_PER_DAY / SECONDS_PER_DAY)),
           index: 0,
         }),
         refCycle: 0,
@@ -528,14 +673,14 @@ export class PipelineCollator {
     const calRateSPerDay =
       numPts > 0 ? roundTo(((nominalBeatIntervalSec - calPeriodSec) / nominalBeatIntervalSec) * SECONDS_PER_DAY, 2) : 0;
     const macroCentroidBeatErrorMs = numPts > 0 ? roundTo(Math.abs(basePll.kalmanParityOffsetSec * invSlope) * MS_PER_SEC, 3) : 0;
-    const microParityOffsetSec = lastSegMicro
-      ? (basePll.kalmanParityOffsetSec + (lastSegMicro.deltaOddSec - lastSegMicro.deltaEvenSec)) * invSlope
+    const microParityOffsetSec = lastSegSelection
+      ? (basePll.kalmanParityOffsetSec + (lastSegSelection.deltaOddSec - lastSegSelection.deltaEvenSec)) * invSlope
       : basePll.kalmanParityOffsetSec * invSlope;
     const kalmanLockedBeatErrorMs = numPts > 0 ? roundTo(Math.abs(microParityOffsetSec) * MS_PER_SEC, 3) : 0;
 
     const projectedPll: TimegrapherPllState = {
       ...basePll,
-      kalmanBaseTimeSec: (basePll.kalmanBaseTimeSec + (lastSegMicro?.deltaEvenSec ?? 0)) * invSlope,
+      kalmanBaseTimeSec: (basePll.kalmanBaseTimeSec + (lastSegSelection?.deltaEvenSec ?? 0)) * invSlope,
       kalmanPeriodSec: calPeriodSec,
       kalmanParityOffsetSec: microParityOffsetSec,
       driftRateSPerDay: calRateSPerDay,
@@ -543,7 +688,7 @@ export class PipelineCollator {
       lockState: numPts > 0 ? basePll.lockState : 'searching',
     };
 
-    const stage4: WatchBeatPointExtractionResult = {
+    const stage3: WatchBeatPointExtractionResult = {
       bph,
       bootstrapBeats,
       bootstrapCycles,
@@ -561,12 +706,18 @@ export class PipelineCollator {
       macroCentroidBeatErrorMs,
       microOnsetActive,
       microSuperFoldCount: allMicroFolds.length,
+      microConvergedEpochCount,
+      microEpochBeatErrorSpreadMs,
+      microInProgressBlocks,
       microBeatErrorConfidence,
       microXcorrSimilarity,
       evenBurstSpanMs,
       oddBurstSpanMs,
       microSuperFolds: allMicroFolds,
       microRepresentativeFold,
+      microGates: microRepresentativeFold?.gates ?? lastSegSelection?.latestPass.gates ?? null,
+      microFallbackToCentroid: microOnsetActive ? microBeatErrorConfidence !== 'high' : false,
+      amplitude,
       lockedBeatCount: numPts,
       lockRatio,
       lockAcquisitionTimeSec,
@@ -586,7 +737,7 @@ export class PipelineCollator {
 
     const calibratedUnfolded = this.unfoldedBeats
       .map((b) => {
-        const segMicro = this.segmentMicroMap.get(b.segmentId);
+        const segMicro = segmentMicroSelections.get(b.segmentId);
         const shiftSec = segMicro ? (b.parity === 'even' ? segMicro.deltaEvenSec : segMicro.deltaOddSec) : 0;
         const arrivalCalSec = (b.nominalArrivalSec + shiftSec) * invSlope;
         return { beat: b, arrivalCalSec };
@@ -598,7 +749,6 @@ export class PipelineCollator {
         return windowStartSec <= 0 || entry.arrivalCalSec >= windowStartSec - 1e-6;
       });
 
-    // Fallback t0 for any segment whose unfolded beats are in-window without an in-window folded beat
     const fallbackOffsetsBySeg = new Map<number, number[]>();
     for (const { beat, arrivalCalSec } of calibratedUnfolded) {
       if (foldedT0BySeg.has(beat.segmentId)) continue;
@@ -625,11 +775,17 @@ export class PipelineCollator {
       };
     });
 
+    const segmentOnsetShifts = new Map<number, SegmentOnsetShift>();
+    for (const [segId, sel] of segmentMicroSelections) {
+      segmentOnsetShifts.set(segId, { evenSec: sel.deltaEvenSec * invSlope, oddSec: sel.deltaOddSec * invSlope });
+    }
+
     return {
       stage1,
       stage2,
-      stage4,
+      stage3,
       clock: resolvedClock,
+      segmentOnsetShifts,
       unfoldedBeats,
       windowStartSec: roundTo(windowStartSec, 4),
       windowEndSec: roundTo(windowEndSec, 4),
@@ -681,7 +837,6 @@ export class PipelineCollator {
       return [makeSearching(windowStartSec, windowEndSec)];
     }
 
-    // Merge adjacent blocks of identical state
     const runs: Array<{ state: 'locked' | 'searching'; startSec: number; endSec: number; blockIndices: Set<number> }> = [];
     for (const cb of clippedBlocks) {
       const prev = runs[runs.length - 1];
@@ -698,7 +853,6 @@ export class PipelineCollator {
       }
     }
 
-    // Snap first/last edges cleanly to window bounds
     runs[0].startSec = windowStartSec;
     runs[runs.length - 1].endSec = Math.max(runs[runs.length - 1].endSec, windowEndSec);
 

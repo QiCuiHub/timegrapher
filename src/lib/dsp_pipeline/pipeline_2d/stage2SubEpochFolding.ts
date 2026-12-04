@@ -1,4 +1,4 @@
-import { bphToTickPeriodMs, sanitizeWatchBph } from '../watchBph';
+import { bphToTickPeriodMs, sanitizeWatchBph } from '../../watchBph';
 import {
   cancelKnownCombHarmonics,
   cancelSubPeriodHarmonicComb,
@@ -8,7 +8,7 @@ import {
   subtractUnbiasedCombForHarmonics,
   toStationaryCombModel,
 } from './combFilter';
-import * as consts from './consts';
+import * as consts from '../consts';
 import {
   circularBinDistance,
   clamp,
@@ -21,7 +21,7 @@ import {
   sampleLinearCircular,
   toSnrDb,
   wrapMod,
-} from './sharedMath';
+} from '../sharedMath';
 import type {
   HarmonicCombCancellationResult,
   Stage1WhiteningInput,
@@ -36,7 +36,7 @@ import type {
   TwoPeakCandidateConfig,
   TwoPeakCandidateEvaluation,
   TwoPeakPickerParams,
-} from './types';
+} from '../types';
 
 const floor = Math.floor;
 const round = Math.round;
@@ -656,9 +656,11 @@ function buildStage2CycleFolderInternal(stage1WhiteningResult: Stage1WhiteningIn
     const data2D = pass2D.data;
 
     // Check that the earliest needed frame of this window is still inside the rolling 2D ring
+    // (only applicable once the rolling ring has compacted past frame 0; at base2D === 0, the
+    // first halfS1Fft/s1HopSize (~2.67) pre-window positions are always negative and zero-padded).
     const earliestT = Math.min(start * cyclePeriodSec, centerTimeBase + (start - request.centerCycle) * actCycleSec);
     const earliestLocalPos = (earliestT * sampleRate - halfS1Fft) / s1HopSize - base2D;
-    if (earliestLocalPos < -2) {
+    if (base2D > 0 && earliestLocalPos < -2) {
       return fallbackTo1D();
     }
 
@@ -769,47 +771,55 @@ function buildStage2CycleFolderInternal(stage1WhiteningResult: Stage1WhiteningIn
       return rows;
     };
 
-    // Step 1: Detect 0-ppm stationary comb harmonics ONCE on the 1D broadband mean across all 2D bins
+    // Step 1: Detect 0-ppm stationary comb harmonics ONCE on the 1D broadband mean across all 2D bins.
+    // Only pre-subtract a harmonic at 0 ppm if it is actually sharper at 0 ppm than in the de-sloped
+    // watch frame; subtracting a wrong-slope (drifting) comb at 0 ppm smears it and carves negative
+    // dipole craters into the de-sloped fold.
     const isZeroSlope = Math.abs(activeBeatPeriodSec - nominalBeatIntervalSec) <= consts.EPS_TIME_SEC;
     let preHarms: number[] = [];
     let preSuppDb = 0;
     let zeroStencil: ReturnType<typeof buildStencil> | null = null;
+    const activeStencil = isZeroSlope ? null : buildStencil(activeBeatPeriodSec);
 
-    if (combCancellationEnabled) {
+    const foldBroadbandWithStencil = (stencil: ReturnType<typeof buildStencil>): Float64Array | null => {
+      if (stencil.maxF < stencil.minF) return null;
+      const invB = 1 / numBins2D;
+      const bbRows: Float64Array[] = new Array(kCycles);
+      const { i0Arr, i1Arr, i2Arr, i3Arr, w0Arr, w1Arr, w2Arr, w3Arr } = stencil;
+      const spanF = stencil.maxF - stencil.minF + 1;
+      const bbFrame = new Float64Array(spanF);
+      for (let f = 0; f < spanF; f++) {
+        const baseOff = (stencil.minF + f) * numBins2D;
+        let s = 0;
+        for (let b = 0; b < numBins2D; b++) s += data2D[baseOff + b];
+        bbFrame[f] = s * invB;
+      }
+      const fMinOff = stencil.minF;
+      for (let r = 0; r < kCycles; r++) {
+        const rowBase = r * nBins;
+        const sampled = new Float64Array(nBins);
+        for (let p = 0; p < nBins; p++) {
+          const idx = rowBase + p;
+          const o0 = i0Arr[idx];
+          if (o0 < 0) continue;
+          const v =
+            w0Arr[idx] * bbFrame[o0 / numBins2D - fMinOff] +
+            w1Arr[idx] * bbFrame[i1Arr[idx] / numBins2D - fMinOff] +
+            w2Arr[idx] * bbFrame[i2Arr[idx] / numBins2D - fMinOff] +
+            w3Arr[idx] * bbFrame[i3Arr[idx] / numBins2D - fMinOff];
+          sampled[p] = v > 0 ? v : 0;
+        }
+        const med = computeArrayMedian(sampled);
+        for (let p = 0; p < nBins; p++) sampled[p] -= med;
+        bbRows[r] = sampled;
+      }
+      return foldSampledRows(bbRows, nBins);
+    };
+
+    if (combCancellationEnabled && !isZeroSlope && activeStencil) {
       zeroStencil = buildStencil(nominalBeatIntervalSec);
-      if (zeroStencil.maxF >= zeroStencil.minF) {
-        const invB = 1 / numBins2D;
-        const zeroBbRows: Float64Array[] = new Array(kCycles);
-        const { i0Arr, i1Arr, i2Arr, i3Arr, w0Arr, w1Arr, w2Arr, w3Arr } = zeroStencil;
-        // Precompute broadband frame mean only for [minF..maxF]
-        const spanF = zeroStencil.maxF - zeroStencil.minF + 1;
-        const bbFrame = new Float64Array(spanF);
-        for (let f = 0; f < spanF; f++) {
-          const baseOff = (zeroStencil.minF + f) * numBins2D;
-          let s = 0;
-          for (let b = 0; b < numBins2D; b++) s += data2D[baseOff + b];
-          bbFrame[f] = s * invB;
-        }
-        const fMinOff = zeroStencil.minF;
-        for (let r = 0; r < kCycles; r++) {
-          const rowBase = r * nBins;
-          const sampled = new Float64Array(nBins);
-          for (let p = 0; p < nBins; p++) {
-            const idx = rowBase + p;
-            const o0 = i0Arr[idx];
-            if (o0 < 0) continue;
-            const v =
-              w0Arr[idx] * bbFrame[o0 / numBins2D - fMinOff] +
-              w1Arr[idx] * bbFrame[i1Arr[idx] / numBins2D - fMinOff] +
-              w2Arr[idx] * bbFrame[i2Arr[idx] / numBins2D - fMinOff] +
-              w3Arr[idx] * bbFrame[i3Arr[idx] / numBins2D - fMinOff];
-            sampled[p] = v > 0 ? v : 0;
-          }
-          const med = computeArrayMedian(sampled);
-          for (let p = 0; p < nBins; p++) sampled[p] -= med;
-          zeroBbRows[r] = sampled;
-        }
-        const zeroBbFold = foldSampledRows(zeroBbRows, nBins);
+      const zeroBbFold = foldBroadbandWithStencil(zeroStencil);
+      if (zeroBbFold) {
         const preComb = cancelSubPeriodHarmonicComb(zeroBbFold, {
           cyclePeriodMs,
           enabled: true,
@@ -817,13 +827,36 @@ function buildStage2CycleFolderInternal(stage1WhiteningResult: Stage1WhiteningIn
           maxHarmonic: combMaxHarmonic,
           marginSigma: combMarginSigma,
         });
-        preHarms = preComb.cancelledHarmonics;
-        preSuppDb = preComb.combSuppressionDb;
+        if (preComb.cancelledHarmonics.length > 0) {
+          const deSlopedBbFold = foldBroadbandWithStencil(activeStencil);
+          let preIsSharper = true;
+          if (deSlopedBbFold) {
+            const deSlopedComb = cancelSubPeriodHarmonicComb(deSlopedBbFold, {
+              cyclePeriodMs: actCycleSec * consts.MS_PER_SEC,
+              enabled: true,
+              minHarmonic: combMinHarmonic,
+              maxHarmonic: combMaxHarmonic,
+              marginSigma: combMarginSigma,
+            });
+            let prePeak = 0;
+            let deSlopedPeak = 0;
+            for (let p = 0; p < nBins; p++) {
+              if (preComb.combTemplate[p] > prePeak) prePeak = preComb.combTemplate[p];
+              if (deSlopedComb.combTemplate[p] > deSlopedPeak) deSlopedPeak = deSlopedComb.combTemplate[p];
+            }
+            // Prefer post-fold cancellation unless the 0-ppm comb is genuinely sharper (>5% taller template)
+            preIsSharper = prePeak > deSlopedPeak * 1.05;
+          }
+          if (preIsSharper) {
+            preHarms = preComb.cancelledHarmonics;
+            preSuppDb = preComb.combSuppressionDb;
+          }
+        }
       }
     }
 
     // Step 2: Per-bin unbiased pre-fold subtraction (when preHarms exist) + de-sloped 10%-trimmed fold
-    const activeStencil = isZeroSlope && zeroStencil ? zeroStencil : buildStencil(activeBeatPeriodSec);
+    const foldStencil = activeStencil ?? zeroStencil ?? buildStencil(activeBeatPeriodSec);
     const binProfiles: Float64Array[] = new Array(numBins2D);
     for (let b = 0; b < numBins2D; b++) {
       let cMedPre: Float64Array | null = null;
@@ -832,7 +865,7 @@ function buildStage2CycleFolderInternal(stage1WhiteningResult: Stage1WhiteningIn
         const zeroBinFold = foldSampledRows(zeroBinRows, nBins);
         cMedPre = extractCombMedianForHarmonics(zeroBinFold, preHarms);
       }
-      const deSlopedRows = sampleBinRowsWithStencil(activeStencil, b, cMedPre);
+      const deSlopedRows = sampleBinRowsWithStencil(foldStencil, b, cMedPre);
       binProfiles[b] = foldSampledRowsTrimmed(deSlopedRows, nBins);
     }
 

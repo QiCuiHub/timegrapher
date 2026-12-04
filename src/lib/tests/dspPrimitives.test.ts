@@ -4,16 +4,22 @@ import FFT from 'fft.js';
 import kalmanFilterPkg from 'kalman-filter';
 import {
   AGGRESSIVE_COMB_INTERFERENCE_HZ,
+  AdaptiveMicro2DAccumulator,
   RAYLEIGH_MEDIAN_FACTOR,
+  STFT_AMPLITUDE_TIME_FLOOR_MS,
+  STFT_BEAT_ERROR_CENTROID_FLOOR_MS,
+  STFT_BEAT_ERROR_CFD_FLOOR_MS,
   STREAM_2D_RING_COMPACT_STEP_SEC,
   STREAM_2D_RING_RETENTION_SEC,
   STREAM_ENVELOPE_COMPACT_STEP_SEC,
   STREAM_ENVELOPE_RETENTION_SEC,
   StreamingSpectralWhitener,
+  amplitudeDegToLiftTimeMs,
   cancelSubPeriodHarmonicComb,
   collapse2DWithWeights,
   computeArrayMedian,
   computeWatchCaseWienerWeights,
+  computeWitschiAmplitude,
   createBeatKalmanFilter,
   createStage2StreamingFolder,
   deriveCombMaxHarmonic,
@@ -22,10 +28,14 @@ import {
   extractCombMedianForHarmonics,
   extractTemplatesDirectlyFromStage2Fold,
   findConsensusValue1D,
+  liftTimeMsToAmplitudeDeg,
   measureBeatInFoldedProfile,
-  pickMicroCrossParityOnsets,
+  pickMicroLeadingEdgeOnsets,
+  propagateLiftTimeUncertaintyDeg,
+  selectModeParityLiftTimeMs,
   subtractUnbiasedCombForHarmonics,
   toZeroMeanUnitTemplate,
+  type MicroOnsetFoldSnapshot,
 } from '../dsp_pipeline/main';
 import { computeMedianAndMadSigma, refineParabolicPeakIndex } from '../dsp_pipeline/sharedMath';
 import { synthesizeWatchTimegrapherPcm } from '../syntheticWatchPcm';
@@ -1008,7 +1018,7 @@ test('Stage 2 compensates foldedBeatErrorMs & parityShiftSec at +/-300 s/d, pres
 });
 
 // ============================================================================
-// 4. STAGE 4 PRIMITIVES (stage4BeatExtraction.ts)
+// 4. STAGE 3 PRIMITIVES (stage3BeatExtraction.ts)
 // ============================================================================
 
 test('createBeatKalmanFilter 3-state predict and sequential Even/Odd correct reduce phase covariance accurately', () => {
@@ -1096,11 +1106,14 @@ test('measureBeatInFoldedProfile and evaluateFoldedCircularNcc locate unbiased s
   );
 });
 
-test('pickMicroCrossParityOnsets recovers unbiased Beat Error and anchored onset foot markers under reversed unlock/drop energy and missing Tock unlock', () => {
+test('pickMicroLeadingEdgeOnsets recovers unbiased CFD Beat Error across reversed/Co-Axial bursts and isolates all 4 confidence gates', () => {
   const nBins = 667;
   const cyclePeriodMs = 1000 / 3;
   const beatPeriodMs = cyclePeriodMs * 0.5;
   const binMs = cyclePeriodMs / nBins;
+  const evenStartMs = 60.0;
+  const oddStartMs = evenStartMs + beatPeriodMs + 0.6;
+
   const addClick = (prof: Float64Array, centerMs: number, amp: number, sigmaMs = 0.65) => {
     const centerBin = centerMs / binMs;
     const sigmaBins = sigmaMs / binMs;
@@ -1112,58 +1125,564 @@ test('pickMicroCrossParityOnsets recovers unbiased Beat Error and anchored onset
     }
   };
 
-  // 1) Reversed unlock/drop amplitudes with true BE = 0.60 ms (Odd shifted +0.60 ms)
-  const profRev = new Float64Array(nBins).fill(0.01);
   let seed = 0x11335577;
-  for (let i = 0; i < nBins; i++) {
-    seed = (seed * 1664525 + 1013904223) >>> 0;
-    profRev[i] += 0.002 * (seed / 0xffffffff - 0.5);
-  }
-  const evenStartMs = 60.0;
-  const oddStartMs = evenStartMs + beatPeriodMs + 0.6;
-  addClick(profRev, evenStartMs + 0.0, 0.95);
-  addClick(profRev, evenStartMs + 3.0, 0.45);
-  addClick(profRev, evenStartMs + 8.0, 0.3);
-  addClick(profRev, oddStartMs + 0.0, 0.3);
-  addClick(profRev, oddStartMs + 3.0, 0.45);
-  addClick(profRev, oddStartMs + 8.0, 0.95);
+  const makeNoisyBase = (noiseAmp = 0.002) => {
+    const out = new Float64Array(nBins);
+    for (let i = 0; i < nBins; i++) {
+      seed = (seed * 1664525 + 1013904223) >>> 0;
+      out[i] = 0.01 + noiseAmp * (seed / 0xffffffff - 0.5);
+    }
+    return out;
+  };
 
-  // Macro centroids pulled ~3 ms apart in opposite directions
-  const onsetRev = pickMicroCrossParityOnsets(
-    profRev,
-    (evenStartMs + 2.0) / binMs,
-    (oddStartMs + 6.0) / binMs,
+  const makePair = (
+    evenClicks: Array<[number, number]>,
+    oddClicks: Array<[number, number]>,
+    opts: { noiseAmp?: number; oddShiftHalfBMs?: number; preBumpMs?: number; preBumpAmp?: number; bgSpikeAmp?: number } = {},
+  ) => {
+    const noiseAmp = opts.noiseAmp ?? 0.002;
+    const profA = makeNoisyBase(noiseAmp);
+    const profB = makeNoisyBase(noiseAmp);
+    for (const [off, amp] of evenClicks) {
+      addClick(profA, evenStartMs + off, amp);
+      addClick(profB, evenStartMs + off, amp);
+    }
+    for (const [off, amp] of oddClicks) {
+      addClick(profA, oddStartMs + off, amp);
+      addClick(profB, oddStartMs + off + (opts.oddShiftHalfBMs ?? 0), amp);
+    }
+    if (opts.preBumpMs !== undefined && opts.preBumpAmp !== undefined) {
+      addClick(profA, evenStartMs + opts.preBumpMs, opts.preBumpAmp, 0.7);
+      addClick(profB, evenStartMs + opts.preBumpMs, opts.preBumpAmp, 0.7);
+    }
+    if (opts.bgSpikeAmp !== undefined) {
+      addClick(profA, evenStartMs + 60.0, opts.bgSpikeAmp, 0.7);
+      addClick(profB, evenStartMs + 60.0, opts.bgSpikeAmp, 0.7);
+    }
+    const profF = new Float64Array(nBins);
+    for (let i = 0; i < nBins; i++) profF[i] = 0.5 * (profA[i] + profB[i]);
+    return { profF, profA, profB };
+  };
+
+  // 1) Reversed unlock/drop amplitudes (3v3, BE = 0.60 ms) pass all 4 gates cleanly
+  const rev = makePair(
+    [
+      [0.0, 0.95],
+      [3.0, 0.45],
+      [8.0, 0.3],
+    ],
+    [
+      [0.0, 0.3],
+      [3.0, 0.45],
+      [8.0, 0.95],
+    ],
+  );
+  const resRev = pickMicroLeadingEdgeOnsets({
+    profileF: rev.profF,
+    profileA: rev.profA,
+    profileB: rev.profB,
+    weightA: 10,
+    weightB: 10,
+    evenMacroBin: (evenStartMs + 2.0) / binMs,
+    oddMacroBin: (oddStartMs + 6.0) / binMs,
     cyclePeriodMs,
     beatPeriodMs,
+  });
+  assert.equal(resRev.valid, true);
+  assert.equal(resRev.highConfidence, true);
+  assert.equal(resRev.fallbackToCentroid, false);
+  assert.equal(resRev.gates.splitHalfPassed, true);
+  assert.equal(resRev.gates.preOnsetPassed, true);
+  assert.equal(resRev.gates.clickPowerPassed, true);
+  assert.equal(resRev.gates.backgroundPassed, true);
+  assert.ok(Math.abs(resRev.beatErrorMs - 0.6) < 0.15, `Expected BE ~0.60 ms, got ${resRev.beatErrorMs}`);
+
+  // 2) Co-Axial asymmetric click counts (2v3 at high SNR >= 50 sigma) pass all 4 gates
+  const coax = makePair(
+    [
+      [0.0, 0.8],
+      [6.5, 0.95],
+    ],
+    [
+      [0.0, 0.6],
+      [3.5, 0.7],
+      [7.8, 0.95],
+    ],
   );
-  assert.equal(onsetRev.valid, true);
-  assert.ok(onsetRev.xcorrSimilarity > 0.75, `Expected high xcorrSimilarity > 0.75, got ${onsetRev.xcorrSimilarity}`);
-  const measuredBeRev = Math.abs((onsetRev.oddOnsetBin - onsetRev.evenOnsetBin) * binMs - beatPeriodMs);
-  assert.ok(Math.abs(measuredBeRev - 0.6) < 0.15, `Expected recovered BE near 0.60 ms, got ${measuredBeRev.toFixed(3)} ms`);
-  assert.ok(onsetRev.evenSpanMs > 6.5 && onsetRev.oddSpanMs > 6.5);
-
-  // 2) Missing Tock unlocking click (Odd starts at +3.5 ms) rescued via shared Impulse+Drop (3.5 ms & 11.5 ms) cross-parity
-  const profMissing = new Float64Array(nBins).fill(0.01);
-  for (let i = 0; i < nBins; i++) {
-    seed = (seed * 1664525 + 1013904223) >>> 0;
-    profMissing[i] += 0.002 * (seed / 0xffffffff - 0.5);
-  }
-  addClick(profMissing, evenStartMs + 0.0, 0.9);
-  addClick(profMissing, evenStartMs + 3.5, 0.5);
-  addClick(profMissing, evenStartMs + 11.5, 0.55);
-  addClick(profMissing, oddStartMs + 3.5, 0.55);
-  addClick(profMissing, oddStartMs + 11.5, 0.9);
-
-  const onsetMissing = pickMicroCrossParityOnsets(
-    profMissing,
-    (evenStartMs + 4.5) / binMs,
-    (oddStartMs + 8.0) / binMs,
+  const resCoax = pickMicroLeadingEdgeOnsets({
+    profileF: coax.profF,
+    profileA: coax.profA,
+    profileB: coax.profB,
+    weightA: 10,
+    weightB: 10,
+    evenMacroBin: (evenStartMs + 3.5) / binMs,
+    oddMacroBin: (oddStartMs + 4.5) / binMs,
     cyclePeriodMs,
     beatPeriodMs,
+  });
+  assert.equal(resCoax.highConfidence, true);
+  assert.equal(resCoax.gates.evenPeakCount, 2);
+  assert.equal(resCoax.gates.oddPeakCount, 3);
+  assert.ok(Math.abs(resCoax.beatErrorMs - 0.6) < 0.15, `Expected Co-Axial BE ~0.60 ms, got ${resCoax.beatErrorMs}`);
+
+  // 3) Gate 1 isolation: split-half Beat Error shift > 0.25 ms fails Gate 1 while Gates 2-4 pass
+  const g1 = makePair(
+    [
+      [0.0, 0.8],
+      [3.0, 0.5],
+      [8.0, 0.9],
+    ],
+    [
+      [0.0, 0.8],
+      [3.0, 0.5],
+      [8.0, 0.9],
+    ],
+    { oddShiftHalfBMs: 0.75 },
   );
-  assert.equal(onsetMissing.valid, true);
-  assert.ok(onsetMissing.xcorrSimilarity > 0.6);
-  const measuredBeMissing = Math.abs((onsetMissing.oddOnsetBin - onsetMissing.evenOnsetBin) * binMs - beatPeriodMs);
-  assert.ok(Math.abs(measuredBeMissing - 0.6) < 0.2, `Expected rescued BE near 0.60 ms, got ${measuredBeMissing.toFixed(3)} ms`);
-  assert.ok(Math.abs(onsetMissing.evenSpanMs - onsetMissing.oddSpanMs) > 2.0);
+  const resG1 = pickMicroLeadingEdgeOnsets({
+    profileF: g1.profF,
+    profileA: g1.profA,
+    profileB: g1.profB,
+    weightA: 10,
+    weightB: 10,
+    evenMacroBin: (evenStartMs + 4.0) / binMs,
+    oddMacroBin: (oddStartMs + 4.0) / binMs,
+    cyclePeriodMs,
+    beatPeriodMs,
+  });
+  assert.equal(resG1.gates.splitHalfPassed, false);
+  assert.equal(resG1.gates.preOnsetPassed, true);
+  assert.equal(resG1.gates.clickPowerPassed, true);
+  assert.equal(resG1.gates.backgroundPassed, true);
+  assert.equal(resG1.highConfidence, false);
+  assert.equal(resG1.fallbackToCentroid, true);
+
+  // 4) Gate 2 isolation: hidden sub-threshold pre-onset click at -5.0 ms fails Gate 2; negative trough does NOT
+  const g2 = makePair(
+    [
+      [0.0, 0.8],
+      [3.0, 0.5],
+      [8.0, 0.9],
+    ],
+    [
+      [0.0, 0.8],
+      [3.0, 0.5],
+      [8.0, 0.9],
+    ],
+    { preBumpMs: -5.0, preBumpAmp: 0.0014 },
+  );
+  const resG2 = pickMicroLeadingEdgeOnsets({
+    profileF: g2.profF,
+    profileA: g2.profA,
+    profileB: g2.profB,
+    weightA: 10,
+    weightB: 10,
+    evenMacroBin: (evenStartMs + 4.0) / binMs,
+    oddMacroBin: (oddStartMs + 4.0) / binMs,
+    cyclePeriodMs,
+    beatPeriodMs,
+  });
+  assert.equal(resG2.gates.preOnsetPassed, false);
+  assert.equal(resG2.gates.clickPowerPassed, true);
+  assert.equal(resG2.gates.backgroundPassed, true);
+  assert.equal(resG2.highConfidence, false);
+
+  const g2Neg = makePair(
+    [
+      [0.0, 0.8],
+      [3.0, 0.5],
+      [8.0, 0.9],
+    ],
+    [
+      [0.0, 0.8],
+      [3.0, 0.5],
+      [8.0, 0.9],
+    ],
+    { preBumpMs: -5.0, preBumpAmp: -0.006 },
+  );
+  const resG2Neg = pickMicroLeadingEdgeOnsets({
+    profileF: g2Neg.profF,
+    profileA: g2Neg.profA,
+    profileB: g2Neg.profB,
+    weightA: 10,
+    weightB: 10,
+    evenMacroBin: (evenStartMs + 4.0) / binMs,
+    oddMacroBin: (oddStartMs + 4.0) / binMs,
+    cyclePeriodMs,
+    beatPeriodMs,
+  });
+  assert.equal(resG2Neg.gates.preOnsetPassed, true, 'Correlated negative trough must not falsely trip Gate 2');
+
+  // 5) Gate 3 isolation: single-click (N=1) and low-SNR 2-click (maxZ < 50) both fail Gate 3
+  const g3Single = makePair([[0.0, 0.8]], [[0.0, 0.8]]);
+  const resG3Single = pickMicroLeadingEdgeOnsets({
+    profileF: g3Single.profF,
+    profileA: g3Single.profA,
+    profileB: g3Single.profB,
+    weightA: 10,
+    weightB: 10,
+    evenMacroBin: evenStartMs / binMs,
+    oddMacroBin: oddStartMs / binMs,
+    cyclePeriodMs,
+    beatPeriodMs,
+  });
+  assert.equal(resG3Single.gates.clickPowerPassed, false);
+  assert.equal(resG3Single.highConfidence, false);
+
+  const g3Low2 = makePair(
+    [
+      [0.0, 0.006],
+      [6.0, 0.008],
+    ],
+    [
+      [0.0, 0.006],
+      [6.0, 0.008],
+    ],
+    { noiseAmp: 0.002 },
+  );
+  const resG3Low2 = pickMicroLeadingEdgeOnsets({
+    profileF: g3Low2.profF,
+    profileA: g3Low2.profA,
+    profileB: g3Low2.profB,
+    weightA: 10,
+    weightB: 10,
+    evenMacroBin: (evenStartMs + 3.0) / binMs,
+    oddMacroBin: (oddStartMs + 3.0) / binMs,
+    cyclePeriodMs,
+    beatPeriodMs,
+  });
+  assert.equal(resG3Low2.gates.evenPeakCount, 2);
+  assert.equal(resG3Low2.gates.clickPowerPassed, false);
+  assert.equal(resG3Low2.highConfidence, false);
+
+  // 6) Gate 4 isolation: uncancelled clutter spike > 4 sigma in quiet background fails Gate 4
+  const g4 = makePair(
+    [
+      [0.0, 0.8],
+      [3.0, 0.5],
+      [8.0, 0.9],
+    ],
+    [
+      [0.0, 0.8],
+      [3.0, 0.5],
+      [8.0, 0.9],
+    ],
+    { bgSpikeAmp: 0.012 },
+  );
+  const resG4 = pickMicroLeadingEdgeOnsets({
+    profileF: g4.profF,
+    profileA: g4.profA,
+    profileB: g4.profB,
+    weightA: 10,
+    weightB: 10,
+    evenMacroBin: (evenStartMs + 4.0) / binMs,
+    oddMacroBin: (oddStartMs + 4.0) / binMs,
+    cyclePeriodMs,
+    beatPeriodMs,
+  });
+  assert.equal(resG4.gates.backgroundPassed, false);
+  assert.equal(resG4.gates.splitHalfPassed, true);
+  assert.equal(resG4.gates.clickPowerPassed, true);
+  assert.equal(resG4.highConfidence, false);
+});
+
+test('AdaptiveMicro2DAccumulator rigid-shifts drifting blocks, rejects comb/noise bins via online Wiener, and converges on unequal split-half weights', () => {
+  const numBins2D = 12;
+  const nBins = 667;
+  const beatPeriodSec = 1 / 6;
+  const cyclePeriodMs = 2 * beatPeriodSec * 1000;
+  const binMs = cyclePeriodMs / nBins;
+  const acc = new AdaptiveMicro2DAccumulator(numBins2D, nBins);
+
+  let seed = 0x42429999;
+  const rand = () => {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    return seed / 0xffffffff - 0.5;
+  };
+  const addClick = (arr: Float64Array, centerBin: number, amp: number, sigmaBins = 1.3) => {
+    for (let i = 0; i < nBins; i++) {
+      let d = i - centerBin;
+      if (d > nBins * 0.5) d -= nBins;
+      if (d < -nBins * 0.5) d += nBins;
+      if (Math.abs(d) <= 10) arr[i] += amp * Math.exp(-0.5 * (d / sigmaBins) ** 2);
+    }
+  };
+
+  // Push 3 blocks with progressive phase drift (+0, +4.3, +8.7 bins) and unequal cycle weights (10, 10, 5)
+  const blockSpecs = [
+    { driftBins: 0.0, cycles: 10, c0: 0, c1: 9 },
+    { driftBins: 4.3, cycles: 10, c0: 10, c1: 19 },
+    { driftBins: 8.7, cycles: 5, c0: 20, c1: 24 },
+  ];
+  const trueBeBins = 0.55 / binMs;
+
+  for (const blk of blockSpecs) {
+    const evenCenter = 120 + blk.driftBins;
+    const oddCenter = evenCenter + 0.5 * nBins + trueBeBins;
+    const binProfiles: Float64Array[] = [];
+    for (let b = 0; b < numBins2D; b++) {
+      const prof = new Float64Array(nBins);
+      const isSignalBin = b >= 2 && b <= 6;
+      const noiseAmp = isSignalBin ? 0.008 : 0.12;
+      for (let p = 0; p < nBins; p++) prof[p] = noiseAmp * rand();
+      if (isSignalBin) {
+        const lin = new Float64Array(nBins);
+        addClick(lin, evenCenter - 4, 14.0);
+        addClick(lin, evenCenter + 1, 5.0);
+        addClick(lin, evenCenter + 10, 2.5);
+        addClick(lin, oddCenter - 4, 2.5);
+        addClick(lin, oddCenter + 1, 5.0);
+        addClick(lin, oddCenter + 10, 14.0);
+        for (let p = 0; p < nBins; p++) prof[p] += Math.log1p(lin[p]);
+      }
+      binProfiles.push(prof);
+    }
+    acc.pushBlock({
+      binProfiles,
+      evenBinFloat: evenCenter + 1,
+      oddBinFloat: oddCenter + 5,
+      cycleCount: blk.cycles,
+      beatPeriodSec,
+      startCycle: blk.c0,
+      endCycle: blk.c1,
+    });
+  }
+
+  assert.equal(acc.blockCount, 3);
+  assert.equal(acc.cycleCount, 25);
+  const res = acc.evaluate();
+  assert.equal(res.onset.highConfidence, true, `Expected all 4 gates to pass, got ${JSON.stringify(res.onset.gates)}`);
+  assert.ok(Math.abs(res.onset.beatErrorMs - 0.55) < 0.15, `Expected BE ~0.55 ms, got ${res.onset.beatErrorMs}`);
+});
+
+// ============================================================================
+// 5. WITSCHI AMPLITUDE & LOCKED 2.5 ms STFT UNCERTAINTY FLOOR (amplitudeEngine.ts)
+// ============================================================================
+
+test('Symmetric P1 CFD-35 -> P3 CFD-35 lift time eliminates rise-time bias across 18,000-36,000 BPH and scales STFT floor accurately', () => {
+  const targetAmpDeg = 275;
+  const liftAngleDeg = 52;
+  const stftFloorsByBph: number[] = [];
+
+  for (const bph of [18000, 21600, 28800, 36000]) {
+    const beatPeriodMs = 3600000 / bph;
+    const cyclePeriodMs = 2 * beatPeriodMs;
+    const nBins = Math.round(cyclePeriodMs * 2); // 2,000 Hz = 0.50 ms/bin
+    const binMs = cyclePeriodMs / nBins;
+    const trueLiftMs = amplitudeDegToLiftTimeMs(targetAmpDeg, beatPeriodMs, liftAngleDeg);
+    assert.ok(trueLiftMs !== null && trueLiftMs > 4 && trueLiftMs < 16);
+
+    const profA = new Float64Array(nBins);
+    const profB = new Float64Array(nBins);
+    let seed = 0x51510000 + bph;
+    for (let i = 0; i < nBins; i++) {
+      seed = (seed * 1664525 + 1013904223) >>> 0;
+      profA[i] = 0.01 + 0.0015 * (seed / 0xffffffff - 0.5);
+      seed = (seed * 1664525 + 1013904223) >>> 0;
+      profB[i] = 0.01 + 0.0015 * (seed / 0xffffffff - 0.5);
+    }
+
+    const addClick = (prof: Float64Array, centerMs: number, amp: number, sigmaMs = 0.65) => {
+      const centerBin = centerMs / binMs;
+      const sigmaBins = sigmaMs / binMs;
+      for (let i = 0; i < nBins; i++) {
+        let d = i - centerBin;
+        if (d > nBins * 0.5) d -= nBins;
+        if (d < -nBins * 0.5) d += nBins;
+        if (Math.abs(d) <= 12) prof[i] += amp * Math.exp(-0.5 * (d / sigmaBins) ** 2);
+      }
+    };
+
+    const evenStartMs = 40.0;
+    const oddStartMs = evenStartMs + beatPeriodMs + 0.35;
+    const clicks: Array<[number, number]> = [
+      [0.0, 0.9],
+      [trueLiftMs * 0.42, 0.55],
+      [trueLiftMs, 0.95],
+    ];
+    for (const [off, amp] of clicks) {
+      addClick(profA, evenStartMs + off, amp);
+      addClick(profB, evenStartMs + off, amp);
+      addClick(profA, oddStartMs + off, amp);
+      addClick(profB, oddStartMs + off, amp);
+    }
+    const profF = new Float64Array(nBins);
+    for (let i = 0; i < nBins; i++) profF[i] = 0.5 * (profA[i] + profB[i]);
+
+    const onset = pickMicroLeadingEdgeOnsets({
+      profileF: profF,
+      profileA: profA,
+      profileB: profB,
+      weightA: 10,
+      weightB: 10,
+      evenMacroBin: (evenStartMs + trueLiftMs * 0.5) / binMs,
+      oddMacroBin: (oddStartMs + trueLiftMs * 0.5) / binMs,
+      cyclePeriodMs,
+      beatPeriodMs,
+    });
+
+    assert.equal(onset.highConfidence, true, `BPH=${bph}: expected 4/4 gates to pass`);
+    assert.equal(onset.evenClicks.length, 3, `BPH=${bph}: expected 3 resolved even clicks`);
+    assert.equal(onset.oddClicks.length, 3, `BPH=${bph}: expected 3 resolved odd clicks`);
+    assert.ok(
+      onset.evenLiftTimeMs !== null && Math.abs(onset.evenLiftTimeMs - trueLiftMs) < 0.25,
+      `BPH=${bph}: symmetric P1->P3 CFD lift time (${onset.evenLiftTimeMs}) must match true ${trueLiftMs.toFixed(2)} ms`,
+    );
+    assert.ok(
+      onset.evenSpanMs - trueLiftMs > 0.4,
+      `BPH=${bph}: onset-to-crest burst span (${onset.evenSpanMs.toFixed(2)} ms) should show rise-time bias vs symmetric CFD lift time`,
+    );
+
+    const epoch: MicroOnsetFoldSnapshot = {
+      segmentId: 0,
+      passIndex: 0,
+      isFinal: true,
+      startCycle: 0,
+      endCycle: 19,
+      cycleCount: 20,
+      cyclePeriodMs,
+      beatPeriodMs,
+      profile: profF,
+      baselineSigma: onset.bgSigma,
+      evenMacroPhaseMs: evenStartMs + trueLiftMs * 0.5,
+      oddMacroPhaseMs: oddStartMs + trueLiftMs * 0.5,
+      evenOnsetPhaseMs: onset.evenOnsetBin * binMs,
+      oddOnsetPhaseMs: onset.oddOnsetBin * binMs,
+      evenBurstSpanMs: onset.evenSpanMs,
+      oddBurstSpanMs: onset.oddSpanMs,
+      evenClicks: onset.evenClicks,
+      oddClicks: onset.oddClicks,
+      evenClicksA: onset.evenClicksA,
+      oddClicksA: onset.oddClicksA,
+      evenClicksB: onset.evenClicksB,
+      oddClicksB: onset.oddClicksB,
+      evenLiftTimeMs: onset.evenLiftTimeMs,
+      oddLiftTimeMs: onset.oddLiftTimeMs,
+      xcorrSimilarity: onset.xcorrSimilarity,
+      beatErrorMs: onset.beatErrorMs,
+      highConfidence: true,
+      gates: onset.gates,
+    };
+
+    const amp = computeWitschiAmplitude({ epochs: [epoch], testMode: 'standard', liftAngleDeg });
+    assert.equal(amp.status, 'valid', `BPH=${bph}: expected valid amplitude`);
+    assert.ok(amp.amplitudeDeg !== null && Math.abs(amp.amplitudeDeg - targetAmpDeg) < 8.0, `BPH=${bph}: got ${amp.amplitudeDeg}°`);
+    assert.ok(amp.stftFloorDeg !== null && amp.stftFloorDeg > 8 && amp.stftFloorDeg < 40, `BPH=${bph}: floor ${amp.stftFloorDeg}°`);
+    assert.ok(amp.uncertaintyDeg !== null && amp.uncertaintyDeg >= amp.stftFloorDeg);
+    stftFloorsByBph.push(amp.stftFloorDeg);
+  }
+
+  // Higher BPH => shorter lift time => steeper dA/dt => strictly larger STFT amplitude uncertainty floor
+  for (let i = 1; i < stftFloorsByBph.length; i++) {
+    assert.ok(stftFloorsByBph[i] > stftFloorsByBph[i - 1], `Expected STFT floor to increase with BPH: ${stftFloorsByBph.join(', ')}`);
+  }
+});
+
+test('computeWitschiAmplitude handles Standard (3-click + 4-click banking rejection), Special 1 (Co-Axial), Special 2 (AP), out-of-range, and uncertainty floors', () => {
+  // 1) Analytical locked 2.5 ms STFT floor constants
+  assert.ok(Math.abs(STFT_BEAT_ERROR_CFD_FLOOR_MS - 0.5 / Math.sqrt(6)) < 1e-12);
+  assert.equal(STFT_BEAT_ERROR_CENTROID_FLOOR_MS, 1.25);
+  assert.ok(Math.abs(STFT_AMPLITUDE_TIME_FLOOR_MS - 0.551) < 0.005);
+
+  const beatPeriodMs = 3600000 / 28800; // 125 ms
+  const lift52At270 = amplitudeDegToLiftTimeMs(270, beatPeriodMs, 52)!;
+  const lift38At270 = amplitudeDegToLiftTimeMs(270, beatPeriodMs, 38)!;
+  assert.ok(Math.abs(liftTimeMsToAmplitudeDeg(lift52At270, beatPeriodMs, 52)! - 270) < 1e-6);
+
+  const makeClicks = (rels: number[]) =>
+    rels.map((rel, i) => ({
+      onsetPhaseMs: 40 + rel,
+      peakPhaseMs: 40 + rel + 0.6,
+      relOnsetMs: rel,
+      z: i === 0 ? 60 : 80,
+    }));
+
+  const makeEpoch = (
+    evenRels: number[],
+    oddRels: number[],
+    opts: { highConfidence?: boolean; evenMaxZ?: number; oddMaxZ?: number } = {},
+  ): MicroOnsetFoldSnapshot => ({
+    segmentId: 0,
+    passIndex: 0,
+    isFinal: true,
+    startCycle: 0,
+    endCycle: 19,
+    cycleCount: 20,
+    cyclePeriodMs: 2 * beatPeriodMs,
+    beatPeriodMs,
+    profile: new Float64Array(500),
+    baselineSigma: 0.002,
+    evenMacroPhaseMs: 45,
+    oddMacroPhaseMs: 170,
+    evenOnsetPhaseMs: 40,
+    oddOnsetPhaseMs: 165,
+    evenBurstSpanMs: evenRels[evenRels.length - 1] ?? 0,
+    oddBurstSpanMs: oddRels[oddRels.length - 1] ?? 0,
+    evenClicks: makeClicks(evenRels),
+    oddClicks: makeClicks(oddRels),
+    xcorrSimilarity: 0.96,
+    beatErrorMs: 0.2,
+    highConfidence: opts.highConfidence ?? true,
+    gates: {
+      splitHalfPassed: true,
+      splitHalfBeatErrorDiffMs: 0.04,
+      splitHalfLogCorr: 0.96,
+      preOnsetPassed: true,
+      preOnsetCoincZ: 0.5,
+      preOnsetCrossZ: 0.1,
+      clickPowerPassed: true,
+      evenPeakCount: evenRels.length,
+      oddPeakCount: oddRels.length,
+      evenMaxZ: opts.evenMaxZ ?? 90,
+      oddMaxZ: opts.oddMaxZ ?? 90,
+      backgroundPassed: true,
+      bgMaxZ: 1.8,
+    },
+  });
+
+  // 2) Standard 4-click banking rebound at P3 + 2.4 ms must select P3 (index 2), ignoring P4 rebound
+  const fourClick = makeClicks([0, lift52At270 * 0.4, lift52At270, lift52At270 + 2.4]);
+  const stdSel4 = selectModeParityLiftTimeMs(fourClick, beatPeriodMs, 52, 'standard');
+  assert.ok(stdSel4 && stdSel4.lockClickIndex === 2 && Math.abs(stdSel4.liftTimeMs - lift52At270) < 1e-6);
+
+  // 3) Standard rejects 2-click Co-Axial parity (insufficient-clicks), while Special 1 accepts 2v3 at 38 deg
+  const coaxEpoch = makeEpoch([0, lift38At270], [0, lift38At270 * 0.45, lift38At270]);
+  const stdOnCoax = computeWitschiAmplitude({ epochs: [coaxEpoch], testMode: 'standard', liftAngleDeg: 52 });
+  assert.equal(stdOnCoax.status, 'insufficient-clicks');
+  const sp1OnCoax = computeWitschiAmplitude({ epochs: [coaxEpoch], testMode: 'special1', liftAngleDeg: 38 });
+  assert.equal(sp1OnCoax.status, 'valid');
+  assert.ok(sp1OnCoax.amplitudeDeg !== null && Math.abs(sp1OnCoax.amplitudeDeg - 270) < 0.5);
+
+  // 4) Special 2 (AP): when Tick/Tock spans diverge > 1.5 ms, prefers impulse-bearing parity (more clicks / higher Z)
+  const apEpoch = makeEpoch([0, 2.5], [0, lift52At270 * 0.5, lift52At270], { evenMaxZ: 55, oddMaxZ: 95 });
+  const sp2Res = computeWitschiAmplitude({ epochs: [apEpoch], testMode: 'special2', liftAngleDeg: 52 });
+  assert.equal(sp2Res.status, 'valid');
+  assert.ok(sp2Res.amplitudeDeg !== null && Math.abs(sp2Res.amplitudeDeg - 270) < 0.5);
+
+  // 5) Low-confidence & out-of-range gating
+  const lowRes = computeWitschiAmplitude({ epochs: [makeEpoch([0, 3, lift52At270], [0, 3, lift52At270], { highConfidence: false })] });
+  assert.equal(lowRes.status, 'low-confidence');
+  const oorRes = computeWitschiAmplitude({ epochs: [makeEpoch([0, 1.5, 3.0], [0, 1.5, 3.0])], testMode: 'standard', liftAngleDeg: 52 });
+  assert.equal(oorRes.status, 'out-of-range');
+  assert.equal(oorRes.amplitudeDeg, null);
+  assert.equal(oorRes.liftTimeMs, 3.0);
+
+  // 6) Multi-epoch spread & parity asymmetry widen uncertaintyDeg beyond pure stftFloorDeg
+  const ep1 = makeEpoch([0, 3.0, lift52At270 - 1.2], [0, 3.0, lift52At270 - 1.2]);
+  const ep2 = makeEpoch([0, 3.0, lift52At270 + 1.2], [0, 3.0, lift52At270 + 1.2]);
+  const spreadRes = computeWitschiAmplitude({ epochs: [ep1, ep2], testMode: 'standard', liftAngleDeg: 52 });
+  assert.equal(spreadRes.status, 'valid');
+  assert.equal(spreadRes.epochCount, 2);
+  assert.equal(spreadRes.dominantUncertaintySource, 'epoch-spread');
+  assert.ok(spreadRes.uncertaintyDeg! > spreadRes.stftFloorDeg! + 5);
+
+  const asymRes = computeWitschiAmplitude({
+    epochs: [makeEpoch([0, 3.0, lift52At270 - 1.5], [0, 3.0, lift52At270 + 1.5])],
+    testMode: 'standard',
+    liftAngleDeg: 52,
+  });
+  assert.equal(asymRes.dominantUncertaintySource, 'parity-asymmetry');
+  assert.ok(asymRes.uncertaintyDeg! > asymRes.stftFloorDeg! + 3);
+  const exactFloor = propagateLiftTimeUncertaintyDeg(lift52At270, STFT_AMPLITUDE_TIME_FLOOR_MS, beatPeriodMs, 52)!;
+  assert.ok(Math.abs(asymRes.stftFloorDeg! - exactFloor) < 0.2);
 });

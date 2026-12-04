@@ -242,8 +242,8 @@ test('SampleClockCalibrator polls synchronously and stamps immutable buffer cloc
   assert.equal(resolvedBypass.effectiveSampleRateHz, 48000);
 });
 
-test('Stage 5 propagates stamped clockUncertaintyPpm in quadrature and resamplePcmLinear preserves exact rate', () => {
-  // 1. Verify Stage 5 quadrature propagation of clock uncertainty into confidence95SecPerDay
+test('Stage 4 propagates stamped clockUncertaintyPpm in quadrature and resamplePcmLinear preserves exact rate', () => {
+  // 1. Verify Stage 4 quadrature propagation of clock uncertainty into confidence95SecPerDay
   const beats = Array.from({ length: 20 }, (_, k) => ({
     beatIndex: k,
     arrivalTimeSec: k * (1 / 6) + (k % 2 === 0 ? 0.0001 : -0.0001),
@@ -252,7 +252,7 @@ test('Stage 5 propagates stamped clockUncertaintyPpm in quadrature and resampleP
   const fitUncertainClock = regressWatchBeatPoints(beats, { bph: 21600, clockUncertaintyPpm: 15.0 });
   assert.ok(
     fitUncertainClock.confidence95SecPerDay > fitExactClock.confidence95SecPerDay + 1.0,
-    `Expected 15 ppm clock SE (~±2.54 s/d 95% CI) to widen Stage 5 CI (${fitUncertainClock.confidence95SecPerDay} vs ${fitExactClock.confidence95SecPerDay})`,
+    `Expected 15 ppm clock SE (~±2.54 s/d 95% CI) to widen Stage 4 CI (${fitUncertainClock.confidence95SecPerDay} vs ${fitExactClock.confidence95SecPerDay})`,
   );
 
   // 2. Verify end-to-end pipeline applies stampedClock drift cleanly
@@ -277,14 +277,14 @@ test('Stage 5 propagates stamped clockUncertaintyPpm in quadrature and resampleP
     horizonSec: 0,
     fallbackConfig: { sampleRate: 48000, bph: 21600 },
   });
-  const stage5 = regressWatchBeatPoints(snapshot.stage4, {
+  const stage4 = regressWatchBeatPoints(snapshot.stage3, {
     bph: 21600,
     clockUncertaintyPpm: resolvedClock.uncertaintyPpm,
   });
   assert.equal(resolvedClock.source, 'measured');
   assert.ok(
-    Math.abs(stage5.driftSecPerDay - 10.0) < 0.8,
-    `Expected Stage 0 +50 ppm compensation to recover +10.0 s/d watch rate, got ${stage5.driftSecPerDay}`,
+    Math.abs(stage4.driftSecPerDay - 10.0) < 0.8,
+    `Expected Stage 0 +50 ppm compensation to recover +10.0 s/d watch rate, got ${stage4.driftSecPerDay}`,
   );
 
   // 3. Verify resamplePcmLinear uses exact physical sample spacing validFrom / validTo (no (N-1)/(M-1) stretch)

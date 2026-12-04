@@ -1,13 +1,20 @@
 import React, { useEffect, useRef } from 'react';
 import { Mic } from 'lucide-react';
 import type { WatchBeatDataPoint } from '../../lib/dsp_pipeline/main';
-import { WATERFALL_VISUAL_WINDOW_PRESETS_SEC, VisualWindowOption } from '../../lib/frontend/main';
+import {
+  WATERFALL_VISUAL_WINDOW_PRESETS_SEC,
+  VisualWindowOption,
+  WaterfallTraceStore,
+  type SegmentOnsetShift,
+} from '../../lib/frontend/main';
 
 interface TimegrapherWaterfallProps {
-  /** Streamed 0x single-cycle beat detections (indigo/fuchsia; stamped immutably on arrival) */
+  /** Streamed 0x single-cycle beat detections (indigo/fuchsia; stamped on arrival) */
   unfoldedBeats: readonly WatchBeatDataPoint[];
-  /** High-quality folded block beat detections (teal/amber; stamped immutably on top) */
+  /** High-quality folded block beat detections (teal/amber; stamped on top) */
   foldedBeats: readonly WatchBeatDataPoint[];
+  /** Per-segment Micro onset shifts baked into the beat arrivals (applied at render time so convergence never steps the trace) */
+  segmentOnsetShifts?: ReadonlyMap<number, SegmentOnsetShift>;
   /** Selected visual-only sweep width in seconds (10, 30, 60, 120) */
   visualWindowSec: VisualWindowOption;
   onChangeVisualWindow: (sec: VisualWindowOption) => void;
@@ -22,15 +29,6 @@ interface TimegrapherWaterfallProps {
   isSearching: boolean;
   bph: number;
   onConnectMic: () => void;
-}
-
-interface StampedSweepDot {
-  key: string;
-  parity: 'even' | 'odd';
-  /** Immutable arrival timestamp (sec) fixed at the moment the dot was stamped */
-  timeSec: number;
-  /** Immutable phase deviation (ms) relative to the fixed segment anchor */
-  phaseMs: number;
 }
 
 const PAD_LEFT = 64;
@@ -90,23 +88,11 @@ function wrapPhaseMs(phaseMs: number, halfSpanMs: number): number {
   return ((((phaseMs + halfSpanMs) % span) + span) % span) - halfSpanMs;
 }
 
-function pruneOldDots(dots: StampedSweepDot[], cutoffSec: number, seenKeys: Set<string>): void {
-  if (dots.length === 0 || dots[0].timeSec >= cutoffSec) return;
-  let firstKeep = 0;
-  while (firstKeep < dots.length && dots[firstKeep].timeSec < cutoffSec) {
-    seenKeys.delete(dots[firstKeep].key);
-    firstKeep++;
-  }
-  if (firstKeep > 0) {
-    dots.splice(0, firstKeep);
-  }
-}
-
 /**
  * Generously sized hardware-style Timegrapher Waterfall display.
  * - Stationary sweep-and-overwrite rendering (like Weishi 1900 / Witschi Chronoscope):
- *   dots are stamped once at fixed (x, y) and remain completely still until the next
- *   left-to-right sweep erases and overwrites them.
+ *   dots are stamped once at a fixed x and stay put until the next left-to-right sweep erases
+ *   and overwrites them (y only settles once per lock segment when Micro onset converges).
  * - Distinct colors matching the debug waterfall:
  *   - 0x unfolded single-cycle points underneath: Indigo circle (Tick) & Fuchsia diamond (Tock)
  *   - High-quality folded points on top: Teal circle (Tick) & Amber diamond (Tock)
@@ -117,6 +103,7 @@ function pruneOldDots(dots: StampedSweepDot[], cutoffSec: number, seenKeys: Set<
 export const TimegrapherWaterfall: React.FC<TimegrapherWaterfallProps> = ({
   unfoldedBeats,
   foldedBeats,
+  segmentOnsetShifts,
   visualWindowSec,
   onChangeVisualWindow,
   elapsedSec,
@@ -132,22 +119,11 @@ export const TimegrapherWaterfall: React.FC<TimegrapherWaterfallProps> = ({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const sizeRef = useRef<{ width: number; height: number }>({ width: 960, height: 420 });
 
-  // Immutable stamped hardware dot buffers & shared fixed per-segment phase anchor
-  const traceRef = useRef<{
-    unfoldedDots: StampedSweepDot[];
-    foldedDots: StampedSweepDot[];
-    seenKeys: Set<string>;
-    anchorSegmentId: number | null;
-    anchorT0Sec: number;
-    lastDriftPpm: number;
-  }>({
-    unfoldedDots: [],
-    foldedDots: [],
-    seenKeys: new Set(),
-    anchorSegmentId: null,
-    anchorT0Sec: 0,
-    lastDriftPpm: appliedClockDriftPpm,
-  });
+  // Stamped hardware dot buffers & shared fixed per-segment phase anchor (Micro shift applied at render time)
+  const traceRef = useRef<WaterfallTraceStore | null>(null);
+  if (!traceRef.current) {
+    traceRef.current = new WaterfallTraceStore(appliedClockDriftPpm);
+  }
 
   // Smooth monotonic clock anchor for silky 60 FPS left-to-right cursor sweep
   const clockAnchorRef = useRef<{ elapsedSec: number; wallMs: number; maxCursorSec: number }>({
@@ -165,14 +141,7 @@ export const TimegrapherWaterfall: React.FC<TimegrapherWaterfallProps> = ({
 
   // Clear hardware trace cleanly on Reset or BPH change
   useEffect(() => {
-    traceRef.current = {
-      unfoldedDots: [],
-      foldedDots: [],
-      seenKeys: new Set(),
-      anchorSegmentId: null,
-      anchorT0Sec: 0,
-      lastDriftPpm: appliedClockDriftPpm,
-    };
+    traceRef.current!.reset(appliedClockDriftPpm);
     clockAnchorRef.current = {
       elapsedSec: 0,
       wallMs: performance.now(),
@@ -181,59 +150,16 @@ export const TimegrapherWaterfall: React.FC<TimegrapherWaterfallProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [resetToken]);
 
-  // Stamp any newly arrived 0x unfolded & high-quality folded beats immutably (existing dots NEVER move)
+  // Stamp any newly arrived 0x unfolded & high-quality folded beats (X never moves; Y only follows Micro convergence)
   useEffect(() => {
-    const store = traceRef.current;
-    const nominalPeriodSec = 3600 / Math.max(3600, bph);
-
-    const hasIncoming = unfoldedBeats.length > 0 || foldedBeats.length > 0;
-    if (hasIncoming) {
-      // Keep vertical continuity if Stage 0 clock drift compensation locks or toggles mid-stream
-      if (store.anchorSegmentId !== null && Math.abs(appliedClockDriftPpm - store.lastDriftPpm) > 1e-6) {
-        const oldSlope = 1 + store.lastDriftPpm * 1e-6;
-        const newSlope = 1 + appliedClockDriftPpm * 1e-6;
-        const latestU = unfoldedBeats.length > 0 ? unfoldedBeats[unfoldedBeats.length - 1].arrivalTimeSec : 0;
-        const latestF = foldedBeats.length > 0 ? foldedBeats[foldedBeats.length - 1].arrivalTimeSec : 0;
-        const latestT = Math.max(latestU, latestF);
-        if (newSlope > 0 && oldSlope > 0 && latestT > 0) {
-          store.anchorT0Sec += latestT * (1 - newSlope / oldSlope);
-        }
-      }
-      store.lastDriftPpm = appliedClockDriftPpm;
-
-      const stampBatch = (tier: 'unfolded' | 'folded', incoming: readonly WatchBeatDataPoint[], target: StampedSweepDot[]) => {
-        for (let i = 0; i < incoming.length; i++) {
-          const b = incoming[i];
-          const segId = b.segmentId ?? 0;
-          const key = `${tier}:${segId}:${b.beatIndex}:${b.parity}`;
-          if (store.seenKeys.has(key)) continue;
-
-          if (store.anchorSegmentId === null || store.anchorSegmentId !== segId) {
-            store.anchorSegmentId = segId;
-            store.anchorT0Sec = b.arrivalTimeSec - b.beatIndex * nominalPeriodSec;
-          }
-
-          const phaseMs = (store.anchorT0Sec + b.beatIndex * nominalPeriodSec - b.arrivalTimeSec) * 1000;
-          store.seenKeys.add(key);
-          target.push({
-            key,
-            parity: b.parity,
-            timeSec: b.arrivalTimeSec,
-            phaseMs,
-          });
-        }
-      };
-
-      // Anchor on high-quality folded beats first when available, then stamp 0x unfolded beats in the exact same frame
-      stampBatch('folded', foldedBeats, store.foldedDots);
-      stampBatch('unfolded', unfoldedBeats, store.unfoldedDots);
-
-      const cutoffSec = elapsedSec - MAX_DOT_RETENTION_SEC;
-      pruneOldDots(store.unfoldedDots, cutoffSec, store.seenKeys);
-      pruneOldDots(store.foldedDots, cutoffSec, store.seenKeys);
-    } else {
-      store.lastDriftPpm = appliedClockDriftPpm;
-    }
+    traceRef.current!.ingest({
+      foldedBeats,
+      unfoldedBeats,
+      segmentOnsetShifts,
+      appliedClockDriftPpm,
+      nominalPeriodSec: 3600 / Math.max(3600, bph),
+      pruneBeforeSec: elapsedSec - MAX_DOT_RETENTION_SEC,
+    });
 
     clockAnchorRef.current = {
       elapsedSec,
@@ -246,7 +172,7 @@ export const TimegrapherWaterfall: React.FC<TimegrapherWaterfallProps> = ({
       isRunning,
       isStandby,
     };
-  }, [unfoldedBeats, foldedBeats, bph, appliedClockDriftPpm, visualWindowSec, elapsedSec, isRunning, isStandby]);
+  }, [unfoldedBeats, foldedBeats, segmentOnsetShifts, bph, appliedClockDriftPpm, visualWindowSec, elapsedSec, isRunning, isStandby]);
 
   // Track responsive container dimensions without canvas feedback loop
   useEffect(() => {
@@ -289,7 +215,8 @@ export const TimegrapherWaterfall: React.FC<TimegrapherWaterfallProps> = ({
       }
 
       const { visualWindowSec: winSec, elapsedSec: curElapsed, isRunning: running, isStandby: standby } = renderStateRef.current;
-      const { unfoldedDots, foldedDots } = traceRef.current;
+      const trace = traceRef.current!;
+      const { unfoldedDots, foldedDots } = trace;
 
       const plotW = Math.max(64, cssW - PAD_LEFT - PAD_RIGHT);
       const plotH = Math.max(64, cssH - PAD_TOP - PAD_BOTTOM);
@@ -300,13 +227,11 @@ export const TimegrapherWaterfall: React.FC<TimegrapherWaterfallProps> = ({
         const dtWall = Math.max(0, Math.min(0.35, (nowMs - clockAnchorRef.current.wallMs) / 1000));
         tNow = clockAnchorRef.current.elapsedSec + dtWall;
       }
-      if (unfoldedDots.length > 0) {
-        const lastU = unfoldedDots[unfoldedDots.length - 1].timeSec;
-        if (lastU > tNow) tNow = lastU;
+      for (let i = Math.max(0, unfoldedDots.length - 2); i < unfoldedDots.length; i++) {
+        if (unfoldedDots[i].timeSec > tNow) tNow = unfoldedDots[i].timeSec;
       }
-      if (foldedDots.length > 0) {
-        const lastF = foldedDots[foldedDots.length - 1].timeSec;
-        if (lastF > tNow) tNow = lastF;
+      for (let i = Math.max(0, foldedDots.length - 2); i < foldedDots.length; i++) {
+        if (foldedDots[i].timeSec > tNow) tNow = foldedDots[i].timeSec;
       }
       if (tNow < clockAnchorRef.current.maxCursorSec) {
         tNow = clockAnchorRef.current.maxCursorSec;
@@ -415,7 +340,7 @@ export const TimegrapherWaterfall: React.FC<TimegrapherWaterfallProps> = ({
 
         const isCurrentSweep = Math.floor(d.timeSec / winSec) === currentSweepIdx;
         const cx = toX(d.timeSec);
-        const cy = toY(wrapPhaseMs(d.phaseMs, halfSpanMs));
+        const cy = toY(wrapPhaseMs(trace.phaseMsOf(d), halfSpanMs));
 
         if (d.parity === 'even') {
           ctx.fillStyle = isCurrentSweep ? 'rgba(129, 140, 248, 0.78)' : 'rgba(129, 140, 248, 0.38)';
@@ -443,7 +368,7 @@ export const TimegrapherWaterfall: React.FC<TimegrapherWaterfallProps> = ({
 
         const isCurrentSweep = Math.floor(d.timeSec / winSec) === currentSweepIdx;
         const cx = toX(d.timeSec);
-        const cy = toY(wrapPhaseMs(d.phaseMs, halfSpanMs));
+        const cy = toY(wrapPhaseMs(trace.phaseMsOf(d), halfSpanMs));
 
         ctx.strokeStyle = isCurrentSweep ? '#070A12' : 'rgba(7, 10, 18, 0.65)';
         ctx.lineWidth = 1.2;
@@ -477,8 +402,8 @@ export const TimegrapherWaterfall: React.FC<TimegrapherWaterfallProps> = ({
   }, []);
 
   const hasVisibleDots =
-    traceRef.current.unfoldedDots.length > 0 ||
-    traceRef.current.foldedDots.length > 0 ||
+    traceRef.current!.unfoldedDots.length > 0 ||
+    traceRef.current!.foldedDots.length > 0 ||
     unfoldedBeats.length > 0 ||
     foldedBeats.length > 0;
 

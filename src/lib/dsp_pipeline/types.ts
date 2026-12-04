@@ -1,6 +1,62 @@
 import type { State } from 'kalman-filter';
 
 // ============================================================================
+// WITSCHI ESCAPEMENT TEST MODES & AMPLITUDE TYPES
+// ============================================================================
+
+/** Witschi Chronoscope escapement test modes: Standard (Swiss Lever), Special 1 (Co-Axial), Special 2 (AP / Direct-Impulse) */
+export type WitschiTestMode = 'standard' | 'special1' | 'special2';
+
+export interface MicroCorridorClick {
+  /** Rising-edge CFD-35 phase relative to cycle origin (ms in [0, 2*T0)) */
+  onsetPhaseMs: number;
+  /** Parabolically refined crest phase relative to cycle origin (ms in [0, 2*T0)) */
+  peakPhaseMs: number;
+  /** Offset of CFD-35 onset relative to P1 CFD-35 onset (ms; 0 for P1) */
+  relOnsetMs: number;
+  /** Peak height in comb-immune quiet-background sigma (Z-score) */
+  z: number;
+}
+
+export type WitschiAmplitudeStatus = 'valid' | 'unavailable' | 'low-confidence' | 'insufficient-clicks' | 'out-of-range';
+
+export type AmplitudeUncertaintySource = 'stft-floor' | 'epoch-spread' | 'parity-asymmetry';
+
+export interface WitschiAmplitudeResult {
+  status: WitschiAmplitudeStatus;
+  testMode: WitschiTestMode;
+  liftAngleDeg: number;
+  /** Balance wheel half-swing amplitude in degrees (null when status !== 'valid') */
+  amplitudeDeg: number | null;
+  /** Combined 2.5 ms STFT floor + empirical spread uncertainty (+/- degrees, null when invalid) */
+  uncertaintyDeg: number | null;
+  /** Irreducible 2.5 ms STFT kernel floor contribution alone (+/- degrees) */
+  stftFloorDeg: number | null;
+  /** Even (Tick) amplitude in degrees, if computable */
+  evenAmplitudeDeg: number | null;
+  /** Odd (Tock) amplitude in degrees, if computable */
+  oddAmplitudeDeg: number | null;
+  /** Effective symmetric lift time (P1 CFD-35 -> Locking CFD-35) in ms */
+  liftTimeMs: number | null;
+  /** Even parity symmetric lift time (ms) */
+  evenLiftTimeMs: number | null;
+  /** Odd parity symmetric lift time (ms) */
+  oddLiftTimeMs: number | null;
+  /** Combined lift-time uncertainty (ms) */
+  liftTimeUncertaintyMs: number | null;
+  /** Empirical multi-epoch or split-half lift-time SE (ms) */
+  epochLiftUncertaintyMs: number;
+  /** Tick vs. Tock parity lift-time half-spread (ms) */
+  parityLiftSpreadMs: number;
+  /** Number of converged Micro epochs aggregated into this amplitude readout */
+  epochCount: number;
+  /** Dominant uncertainty contributor */
+  dominantUncertaintySource: AmplitudeUncertaintySource;
+  /** Concise explanation of status or active click pairing */
+  reason: string;
+}
+
+// ============================================================================
 // 3-STATE KALMAN / 2ND-ORDER PLL STATE
 // ============================================================================
 
@@ -354,7 +410,7 @@ export interface Stage2BootstrapFoldInput {
 }
 
 // ============================================================================
-// STAGE 4: CLOSED-LOOP MATCHED FILTER & 3-STATE KALMAN / 2ND-ORDER PLL
+// STAGE 3: CLOSED-LOOP MATCHED FILTER, 3-STATE KALMAN / PLL & ADAPTIVE 2D MICRO
 // ============================================================================
 
 export interface BeatLockTimelineSegment {
@@ -366,7 +422,7 @@ export interface BeatLockTimelineSegment {
 }
 
 /**
- * Pure watch beat data point output by Stage 4 (Watch Beat Point Extraction).
+ * Pure watch beat data point output by Stage 3 (Watch Beat Point Extraction).
  * Contains only extracted timing, amplitude, and Kalman/PLL lock state coordinates (no regression fit state).
  */
 export interface WatchBeatDataPoint {
@@ -398,47 +454,101 @@ export interface WatchBeatPointExtractionOptions {
   innovationGateSigma?: number;
   /** Minimum matched-filter normalized cross-correlation required for beat lock (defaults to 0.60) */
   minMatchedFilterNcc?: number;
-  /** Enable 2,000 Hz 3x super-folded cross-parity Micro onset beat-error refinement (defaults to true) */
+  /** Enable 2,000 Hz adaptive 2D Micro onset & amplitude refinement (defaults to true) */
   enableMicroOnsetBeatError?: boolean;
 }
 
 export type MicroBeatErrorConfidence = 'high' | 'low' | 'none';
 
+export interface MicroConfidenceGateStatus {
+  /** Gate 1: Split-Half Stability (|BE_A - BE_B| <= 0.25 ms AND min(rHalfLog_E, rHalfLog_O) >= 0.90) */
+  splitHalfPassed: boolean;
+  splitHalfBeatErrorDiffMs: number;
+  splitHalfLogCorr: number;
+  /** Gate 2: Pre-Onset Null Test H0 on [-10.0, -2.5] ms before P1 (preCoincZ <= 2.2 AND preCrossZ <= 2.5) */
+  preOnsetPassed: boolean;
+  preOnsetCoincZ: number;
+  preOnsetCrossZ: number;
+  /** Gate 3: Click Count & Dynamic-Range Power (min(N_E, N_O) >= 2; if N == 2 require Z_max >= 50 sigma) */
+  clickPowerPassed: boolean;
+  evenPeakCount: number;
+  oddPeakCount: number;
+  evenMaxZ: number;
+  oddMaxZ: number;
+  /** Gate 4: Background Cleanliness (quiet inter-beat bgMaxZ <= 4.0 sigma) */
+  backgroundPassed: boolean;
+  bgMaxZ: number;
+}
+
 export interface MicroOnsetFoldSnapshot {
-  /** Contiguous locked segment ID this super-fold belongs to */
+  /** Contiguous locked segment ID this adaptive fold belongs to */
   segmentId: number;
-  /** First 2*T0 cycle index folded into this super-fold */
+  /** 0-based repeating Micro epoch pass index within this segmentId */
+  passIndex?: number;
+  /** First 2*T0 cycle index folded into this adaptive epoch */
   startCycle: number;
-  /** Last 2*T0 cycle index folded into this super-fold */
+  /** Last 2*T0 cycle index folded into this adaptive epoch */
   endCycle: number;
-  /** Number of 2*T0 cycles folded (endCycle - startCycle + 1) */
+  /** Epoch start timestamp in nominal sample-clock seconds */
+  startTimeSec?: number;
+  /** Epoch end timestamp in nominal sample-clock seconds */
+  endTimeSec?: number;
+  /** Total number of 2*T0 cycles accumulated */
   cycleCount: number;
   /** Full 2*T0 cycle duration in ms */
   cyclePeriodMs: number;
-  /** Local Kalman single-beat period T_beat used to de-slope this super-fold (ms) */
+  /** Local Kalman single-beat period T_beat (ms) */
   beatPeriodMs: number;
-  /** Baseline-subtracted 2,000 Hz de-sloped, comb-cancelled folded profile F_2k(tau) */
+  /** Baseline-subtracted 2,000 Hz 2D Wiener-collapsed profile F_micro(tau) */
   profile: Float64Array;
-  /** Quiet inter-beat background MAD sigma (above 0 baseline) */
+  /** Comb-immune quiet background sigma = max(MAD_sigma(bg), sigma_split) */
   baselineSigma: number;
   /** Tick (Even) Macro centroid corridor center (ms in [0, 2*T0)) */
   evenMacroPhaseMs: number;
   /** Tock (Odd) Macro centroid corridor center (ms in [0, 2*T0)) */
   oddMacroPhaseMs: number;
-  /** Tick (Even) cross-parity anchored unlocking onset phase (ms in [0, 2*T0)) */
+  /** Tick (Even) independent CFD-35 leading-edge onset phase (ms in [0, 2*T0)) */
   evenOnsetPhaseMs: number;
-  /** Tock (Odd) cross-parity anchored unlocking onset phase (ms in [0, 2*T0)) */
+  /** Tock (Odd) independent CFD-35 leading-edge onset phase (ms in [0, 2*T0)) */
   oddOnsetPhaseMs: number;
-  /** Tick (Even) burst span from onset crossing to trailing click peak (ms) */
+  /** Tick (Even) burst span from CFD-35 onset to trailing click peak (ms) */
   evenBurstSpanMs: number;
-  /** Tock (Odd) burst span from onset crossing to trailing click peak (ms) */
+  /** Tock (Odd) burst span from CFD-35 onset to trailing click peak (ms) */
   oddBurstSpanMs: number;
-  /** Normalized Tick-vs-Tock saturated-presence cross-correlation similarity in [0..1] */
+  /** Tick (Even) symmetric P1 CFD-35 -> terminal click CFD-35 lift time (ms) */
+  evenLiftTimeMs?: number | null;
+  /** Tock (Odd) symmetric P1 CFD-35 -> terminal click CFD-35 lift time (ms) */
+  oddLiftTimeMs?: number | null;
+  /** Detected Even (Tick) escapement sub-clicks in chronological order */
+  evenClicks?: MicroCorridorClick[];
+  /** Detected Odd (Tock) escapement sub-clicks in chronological order */
+  oddClicks?: MicroCorridorClick[];
+  /** Split-half A detected Even clicks (for empirical split-half amplitude uncertainty) */
+  evenClicksA?: MicroCorridorClick[];
+  /** Split-half B detected Even clicks */
+  evenClicksB?: MicroCorridorClick[];
+  /** Split-half A detected Odd clicks */
+  oddClicksA?: MicroCorridorClick[];
+  /** Split-half B detected Odd clicks */
+  oddClicksB?: MicroCorridorClick[];
+  /** Split-half corridor log-amplitude Pearson correlation min(rHalfLog_E, rHalfLog_O) in [0..1] */
   xcorrSimilarity: number;
-  /** Intra-cycle drift-compensated Beat Error for this super-fold pass (ms) */
+  /** Intra-cycle drift-compensated CFD-35 Beat Error for this epoch (ms) */
   beatErrorMs: number;
-  /** Whether Tick/Tock saturated-presence similarity meets STAGE4_MICRO_MIN_XCORR_SIMILARITY */
+  /** True only when all 4 statistical confidence gates pass */
   highConfidence: boolean;
+  /** Number of locked 1x blocks accumulated into this epoch */
+  accumulatedBlocks?: number;
+  /** Total accumulated watch duration for this epoch (sec, capped at 30 s) */
+  accumulatedDurationSec?: number;
+  /** True once this epoch converged (all 4 gates passed) or reached the 30 s cap */
+  isConverged?: boolean;
+  /** True once this epoch has been finalized (emitted as an independent data point) */
+  isFinal?: boolean;
+  /** True when !highConfidence and Beat Error falls back cleanly to Macro Centroid */
+  fallbackToCentroid?: boolean;
+  /** Detailed pass/fail status and metrics for all 4 statistical confidence gates */
+  gates?: MicroConfidenceGateStatus;
 }
 
 export interface WatchBeatPointExtractionResult {
@@ -447,7 +557,7 @@ export interface WatchBeatPointExtractionResult {
   bootstrapCycles: number;
   nominalBeatIntervalSec: number;
   cyclePeriodMs: number;
-  /** Total Stage 2 cycle-window folds invoked by Stage 4 in closed loop */
+  /** Total Stage 2 cycle-window folds invoked by Stage 3 in closed loop */
   stage2ClosedLoopFoldCount: number;
   /** Number of post-bootstrap cycle blocks aligned via Kalman phase metrics */
   kalmanAlignedRowsCount: number;
@@ -459,26 +569,38 @@ export interface WatchBeatPointExtractionResult {
   meanMatchedFilterCorr: number;
   /** Converged Kalman / PLL instantaneous rate estimate in s/day */
   kalmanLockedRateSPerDay: number;
-  /** Converged beat error estimate in ms (Micro cross-parity onset when active, else Macro centroid) */
+  /** Converged beat error estimate in ms (Micro onset when active & HIGH, else Macro centroid) */
   kalmanLockedBeatErrorMs: number;
   /** Unmodified Macro matched-filter/Kalman parity offset beat error in ms prior to Micro onset alignment */
   macroCentroidBeatErrorMs: number;
-  /** Whether 2,000 Hz Micro cross-parity onset refinement was applied */
+  /** Whether 2,000 Hz Micro leading-edge refinement was evaluated */
   microOnsetActive: boolean;
-  /** Total 3x super-folds evaluated across locked segments */
+  /** Total Micro epoch snapshots available in the active projection */
   microSuperFoldCount: number;
-  /** Confidence of Micro cross-parity Beat Error ('high' when xcorrSimilarity >= STAGE4_MICRO_MIN_XCORR_SIMILARITY) */
+  /** Number of finalized HIGH-confidence Micro epochs aggregated in the active projection */
+  microConvergedEpochCount: number;
+  /** Empirical Beat Error spread (ms) across in-window converged epochs (Student-t 95% SE for K>=2, split-half diff for K=1) */
+  microEpochBeatErrorSpreadMs: number;
+  /** Number of blocks currently accumulating in the next in-progress Micro epoch (0 when idle) */
+  microInProgressBlocks?: number;
+  /** Confidence of Micro leading-edge Beat Error ('high' when at least one in-window/segment epoch passed all 4 gates) */
   microBeatErrorConfidence: MicroBeatErrorConfidence;
-  /** Median normalized Tick-vs-Tock saturated-presence cross-correlation similarity in [0..1] */
+  /** Median split-half corridor log-amplitude correlation in [0..1] */
   microXcorrSimilarity: number;
   /** Median Tick (Even) escapement burst span in ms */
   evenBurstSpanMs: number;
   /** Median Tock (Odd) escapement burst span in ms */
   oddBurstSpanMs: number;
-  /** All valid 2,000 Hz 3x super-fold snapshots across locked segments (for onset visualization) */
+  /** All valid 2,000 Hz Micro epoch snapshots across visible segments (for onset visualization) */
   microSuperFolds: MicroOnsetFoldSnapshot[];
-  /** Representative 2,000 Hz super-fold snapshot for default onset visualization */
+  /** Representative 2,000 Hz Micro epoch snapshot for default onset visualization */
   microRepresentativeFold: MicroOnsetFoldSnapshot | null;
+  /** Active epoch's 4-gate confidence diagnostics, if evaluated */
+  microGates?: MicroConfidenceGateStatus | null;
+  /** True when Micro confidence is low and Beat Error falls back to Macro Centroid */
+  microFallbackToCentroid?: boolean;
+  /** Computed Witschi balance amplitude & 2.5 ms STFT uncertainty floor for active testMode + liftAngleDeg */
+  amplitude: WitschiAmplitudeResult;
   /** Number of beats where the Kalman/PLL tracker is locked */
   lockedBeatCount: number;
   /** Fraction of duration in locked state [0..1] */
@@ -493,17 +615,8 @@ export interface WatchBeatPointExtractionResult {
   pllState: TimegrapherPllState;
 }
 
-export interface MicroPassShift {
-  deltaEvenSec: number;
-  deltaOddSec: number;
-  evenSpanMs: number;
-  oddSpanMs: number;
-  xcorrSimilarity: number;
-  highConfidence: boolean;
-}
-
 // ============================================================================
-// UNIFIED SOURCE-BLIND STREAMING DSP PIPELINE CONTRACT (STAGES 1 -> 2 -> 4)
+// UNIFIED SOURCE-BLIND STREAMING DSP PIPELINE CONTRACT (STAGES 1 -> 2 -> 3)
 // ============================================================================
 
 export interface StreamPipelineConfig
@@ -552,7 +665,7 @@ export interface StreamedMacroBeat {
   ncc: number;
 }
 
-export interface Stage4BlockEvent {
+export interface Stage3BlockEvent {
   blockIdx: number;
   cStart: number;
   cEnd: number;
@@ -566,14 +679,14 @@ export interface Stage4BlockEvent {
   isPartialFlush: boolean;
 }
 
-export interface Stage4MicroEvent {
+export interface Stage3MicroEvent {
   segmentId: number;
-  /** 0-based super-fold pass index within this segmentId */
+  /** 0-based repeating Micro epoch pass index within this segmentId */
   passIndex: number;
-  /** True once this pass spans a full STAGE4_MICRO_SUPERFOLD_BLOCKS (3) blocks or is finalized on flush */
+  /** True once this epoch converged (4/4 gates passed), reached the 30 s cap, or finalized on flush */
   isFinal: boolean;
   snapshot: MicroOnsetFoldSnapshot;
-  /** Segment-wide converged median Macro->Micro onset shift in nominal seconds */
+  /** This epoch's Macro->Micro leading-edge onset shift in nominal seconds (0 on low-confidence fallback) */
   segmentShift: {
     deltaEvenSec: number;
     deltaOddSec: number;
@@ -583,6 +696,8 @@ export interface Stage4MicroEvent {
     xcorrSimilarity: number;
     evenBurstSpanMs: number;
     oddBurstSpanMs: number;
+    fallbackToCentroid?: boolean;
+    gates?: MicroConfidenceGateStatus;
   };
 }
 
@@ -607,8 +722,8 @@ export interface UnfoldedCycleEvent {
 export type PipelineStreamEvent =
   | { type: 'stage1-meta'; meta: Stage1StreamMeta }
   | { type: 'stage2-fold'; fold: Stage2FoldEvent }
-  | { type: 'stage4-block'; block: Stage4BlockEvent }
-  | { type: 'stage4-micro'; micro: Stage4MicroEvent }
+  | { type: 'stage3-block'; block: Stage3BlockEvent }
+  | { type: 'stage3-micro'; micro: Stage3MicroEvent }
   | { type: 'unfolded-cycle'; cycle: UnfoldedCycleEvent }
   | { type: 'pipeline-reset'; reason: 'bph-change' | 'manual'; bph: number; sampleRate: number };
 
