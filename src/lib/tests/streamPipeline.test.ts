@@ -96,17 +96,6 @@ test('TimegrapherStreamProcessor produces bit-for-bit identical Stages 2, 3, and
   const singleShot = runStreamedPipeline(pcm, { sampleRate, bph: 21600 });
   const chunked128 = runStreamedPipeline(pcm, { sampleRate, bph: 21600 }, 128);
 
-  // Also verify subscribe() delivers identical event stream
-  const subscribedEvents: PipelineStreamEvent[] = [];
-  const subProc = new TimegrapherStreamProcessor({ sampleRate, bph: 21600 });
-  const unsub = subProc.subscribe((ev) => subscribedEvents.push(ev));
-  for (let i = 0; i < pcm.length; i += 128) {
-    subProc.pushPcm(pcm.subarray(i, Math.min(pcm.length, i + 128)));
-  }
-  subProc.flush();
-  unsub();
-  assert.equal(subscribedEvents.length, chunked128.events.length);
-
   // Stage 2 bit-for-bit equality
   assert.deepEqual(chunked128.snapshot.stage2.masterFoldedProfile, singleShot.snapshot.stage2.masterFoldedProfile);
   assert.equal(chunked128.snapshot.stage2.foldedBeatErrorMs, singleShot.snapshot.stage2.foldedBeatErrorMs);

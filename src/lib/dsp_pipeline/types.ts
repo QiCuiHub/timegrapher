@@ -203,12 +203,6 @@ export interface TwoPeakPickerParams {
 }
 
 export interface TwoPeakCandidateConfig extends Partial<TwoPeakPickerParams> {
-  /** Optional phase hint (ms in [0, cyclePeriodMs)) to anchor the primary landmark */
-  anchorHintPhaseMs?: number | null;
-  /** Search radius (ms) around anchorHintPhaseMs (defaults to DEFAULT_STAGE2_ANCHOR_HINT_RADIUS_MS) */
-  anchorHintRadiusMs?: number;
-  /** Optional explicit minimum secondary peak SNR (dB) */
-  minSecondaryPeakSnrDb?: number;
   /** Optional Radon-drifted single-beat period T_beat (ms) for intra-cycle beat-error compensation */
   expectedBeatPeriodMs?: number;
 }
@@ -298,13 +292,6 @@ export interface HarmonicCombCancellationResult {
   /** Conservative upper subtraction envelope (kept-tooth max + marginSigma dispersion) */
   combEnvelope: Float64Array;
   profMed: number;
-  profSigma: number;
-  cancelledHarmonics: number[];
-  combSuppressionDb: number;
-}
-
-export interface StationaryCombModel {
-  envelope: Float64Array;
   profSigma: number;
   cancelledHarmonics: number[];
   combSuppressionDb: number;
@@ -726,5 +713,3 @@ export type PipelineStreamEvent =
   | { type: 'stage3-micro'; micro: Stage3MicroEvent }
   | { type: 'unfolded-cycle'; cycle: UnfoldedCycleEvent }
   | { type: 'pipeline-reset'; reason: 'bph-change' | 'manual'; bph: number; sampleRate: number };
-
-export type PipelineStreamListener = (event: PipelineStreamEvent) => void;

@@ -9,8 +9,6 @@ import {
   STFT_AMPLITUDE_TIME_FLOOR_MS,
   STFT_BEAT_ERROR_CENTROID_FLOOR_MS,
   STFT_BEAT_ERROR_CFD_FLOOR_MS,
-  STREAM_2D_RING_COMPACT_STEP_SEC,
-  STREAM_2D_RING_RETENTION_SEC,
   STREAM_ENVELOPE_COMPACT_STEP_SEC,
   STREAM_ENVELOPE_RETENTION_SEC,
   StreamingSpectralWhitener,
@@ -313,8 +311,8 @@ test('StreamingSpectralWhitener log1p soft-whitening resists intermittent narrow
   assert.equal(bootAfterStep.chunkHasEpochLock, true, 'Sliding 2.5 s Rayleigh floor must recover after 300x noise-floor step');
 });
 
-test('StreamingSpectralWhitener enforces bounded 60s sliding frameEnvelope compaction with zero frame loss and seamless mid-stream updateParams', () => {
-  // Use 24 kHz (hopSize=12 -> exact 2,000 Hz frameRateHz) so 80 s exercises full 60 s + 15 s compaction quickly
+test('StreamingSpectralWhitener enforces bounded 12s sliding frameEnvelope compaction with zero frame loss and seamless mid-stream updateParams', () => {
+  // Use 24 kHz (hopSize=12 -> exact 2,000 Hz frameRateHz) so 24 s exercises multiple 12 s + 4 s compactions quickly
   const sampleRate = 24000;
   const whitener = new StreamingSpectralWhitener({ sampleRate });
   assert.equal(whitener.frameRateHz, 2000);
@@ -323,19 +321,19 @@ test('StreamingSpectralWhitener enforces bounded 60s sliding frameEnvelope compa
   const compactStepFrames = Math.round(STREAM_ENVELOPE_COMPACT_STEP_SEC * whitener.frameRateHz);
   const maxAllowedLen = retentionFrames + compactStepFrames;
 
-  // Stream 80 s in 1 s chunks while tracking the exact envelope value at global frame 130,000 before & after compaction
+  // Stream 24 s in 1 s chunks while tracking the exact envelope value at global frame 36,000 before & after compaction
   const chunkSamples = sampleRate;
   const chunk = new Float32Array(chunkSamples);
   let seed = 0x22446688;
-  let capturedValueAt130k: number | null = null;
+  let capturedValueAt36k: number | null = null;
 
-  for (let sec = 0; sec < 80; sec++) {
+  for (let sec = 0; sec < 24; sec++) {
     for (let i = 0; i < chunkSamples; i++) {
       seed = (seed * 1664525 + 1013904223) >>> 0;
       chunk[i] = 0.005 * (seed / 0xffffffff - 0.5);
     }
-    // Inject a distinct synthetic pulse at t = 65.0 s so global frame 130,000 has a unique value
-    if (sec === 65) {
+    // Inject a distinct synthetic pulse at t = 18.0 s so global frame 36,000 has a unique value
+    if (sec === 18) {
       for (let i = 0; i < 64; i++) chunk[i] += 0.5 * Math.sin((2 * Math.PI * 6000 * i) / sampleRate);
     }
     whitener.push(chunk);
@@ -344,25 +342,25 @@ test('StreamingSpectralWhitener enforces bounded 60s sliding frameEnvelope compa
     assert.ok(s1.frameEnvelope.length <= maxAllowedLen, `Buffer exceeded cap: ${s1.frameEnvelope.length} > ${maxAllowedLen}`);
     assert.equal(s1.totalFrames, (s1.baseFrameIndex ?? 0) + s1.frameEnvelope.length);
 
-    if (sec === 70) {
-      const localIdx = 130000 - (s1.baseFrameIndex ?? 0);
+    if (sec === 19) {
+      const localIdx = 36000 - (s1.baseFrameIndex ?? 0);
       assert.ok(localIdx >= 0 && localIdx < s1.frameEnvelope.length);
-      capturedValueAt130k = s1.frameEnvelope[localIdx];
+      capturedValueAt36k = s1.frameEnvelope[localIdx];
     }
   }
 
   const afterCompaction = whitener.getStage1Input();
   assert.ok(
-    (afterCompaction.baseFrameIndex ?? 0) >= compactStepFrames,
+    (afterCompaction.baseFrameIndex ?? 0) >= compactStepFrames * 2,
     `Expected compaction to advance baseFrameIndex, got ${afterCompaction.baseFrameIndex}`,
   );
   assert.ok(afterCompaction.frameEnvelope.length <= maxAllowedLen);
   assert.equal(afterCompaction.totalFrames, (afterCompaction.baseFrameIndex ?? 0) + afterCompaction.frameEnvelope.length);
-  assert.ok(capturedValueAt130k !== null);
-  const newLocalIdx = 130000 - (afterCompaction.baseFrameIndex ?? 0);
+  assert.ok(capturedValueAt36k !== null);
+  const newLocalIdx = 36000 - (afterCompaction.baseFrameIndex ?? 0);
   assert.equal(
     afterCompaction.frameEnvelope[newLocalIdx],
-    capturedValueAt130k,
+    capturedValueAt36k,
     'Compaction must preserve exact frame values at their global frame indices without loss',
   );
 
@@ -735,7 +733,7 @@ test('StreamingSpectralWhitener 2D passband ring compacts deterministically, sta
 
   const pSingle = wSingle.getStage1Input().passband2D!;
   const pChunked = wChunked.getStage1Input().passband2D!;
-  const maxFrames2D = Math.round((STREAM_2D_RING_RETENTION_SEC + STREAM_2D_RING_COMPACT_STEP_SEC) * wSingle.frameRateHz);
+  const maxFrames2D = Math.round((STREAM_ENVELOPE_RETENTION_SEC + STREAM_ENVELOPE_COMPACT_STEP_SEC) * wSingle.frameRateHz);
 
   assert.ok(pSingle.numBins > 4);
   assert.ok(pSingle.numFrames <= maxFrames2D, `2D ring exceeded cap: ${pSingle.numFrames} > ${maxFrames2D}`);

@@ -1,197 +1,133 @@
+import { median, quantile } from 'd3';
 import FFT from 'fft.js';
+import { generate, hann } from 'window-function';
 import * as consts from '../consts';
 import { clamp, roundTo } from '../sharedMath';
 import type { SoftSpectralWhiteningOptions, Stage1StreamMeta, Stage1WhiteningInput } from '../types';
 
-// ============================================================================
-// STAGE 1: CAUSAL STREAMING SHORT-WINDOW STFT & SOFT SPECTRAL WHITENING
-// ============================================================================
-
 export interface StreamingSpectralWhitenerOptions extends SoftSpectralWhiteningOptions {
-  /** Initial warm-up span (sec) before first Rayleigh noise floor lock (defaults to STAGE1_LOCAL_NOISE_BLOCK_SEC) */
   warmupSec?: number;
 }
 
-/**
- * Single-pass causal Stage 1 STFT & Soft-PHAT + Group-Delay Coherence whitener.
- *
- * - Ingests raw PCM chunks directly (no pre-HPF needed; the 2.5 ms Hann window + passband bin selection
- *   suppresses < 250 Hz DC/hum by > 70 dB at 4 kHz).
- * - Buffers raw passband complex bins briefly during initial warm-up (<= min(2.5 s, bootstrapWindowSec))
- *   so frame 0 starts with an exact Rayleigh median noise floor at zero extra block latency.
- * - Maintains a rolling 2.5 s subsampled magnitude ring buffer updating per-bin invSigmas every 1.25 s,
- *   and stores 2,000 Hz whitened envelope frames in a bounded 60 s sliding buffer with monotonic `baseFrameIndex`.
- */
+const optClamp = (v: number | undefined, fallback: number, lo: number, hi: number): number =>
+  clamp(Number.isFinite(v) ? Number(v) : fallback, lo, hi);
+
+// Causal Stage 1 STFT + soft-PHAT + group-delay coherence whitener (Hann + passband rejects <250 Hz without pre-HPF)
 export class StreamingSpectralWhitener {
   public readonly sampleRate: number;
-  public readonly winSamples: number;
   public readonly fftSize: number;
-  public readonly winOffset: number;
   public readonly hopSize: number;
   public readonly frameRateHz: number;
   public readonly windowDurationMs: number;
 
-  private fMinHz: number;
-  private fMaxHz: number;
-  private whiteningGamma: number;
-  private gammaSq: number;
-  private minBin: number;
-  private maxBin: number;
-  private activePassbandBins: number;
+  private fMinHz!: number;
+  private fMaxHz!: number;
+  private whiteningGamma!: number;
+  private minBin!: number;
+  private maxBin!: number;
 
+  private readonly winOffset: number;
   private readonly hann: Float64Array;
   private readonly fft: FFT;
   private readonly winSlice: Float64Array;
   private readonly specOut: Float64Array;
 
-  // PCM overlap carry buffer
   private pcmBuf: Float64Array;
   private pcmLen = 0;
   private totalSamplesIngested = 0;
 
-  // Bounded sliding 2,000 Hz frameEnvelope buffer
   private readonly retentionFrames: number;
   private readonly compactStepFrames: number;
   private readonly envBuf: Float64Array;
   private envLen = 0;
   private baseFrameIndex = 0;
-
-  // Bounded sliding 2,000 Hz 2D passband ring (unified with fMinHz..fMaxHz) for locked 2D Wiener folding
-  private readonly retentionFrames2D: number;
-  private readonly compactStepFrames2D: number;
-  private ring2D: Float32Array;
+  private ring2D!: Float32Array;
   private ring2DLen = 0;
-  private baseFrameIndex2D = 0;
-  private frameSnrScratch: Float32Array;
 
-  // Causal rolling 2.5 s Rayleigh median noise tracker
+  // Rolling 2.5 s bin-major Rayleigh median noise floor updated every 1.25 s
   private readonly noiseRingCapacity: number;
   private readonly noiseUpdateIntervalFrames: number;
-  private readonly invSigmaSmoothFrames: number;
-  private noiseRing: Float32Array;
+  private noiseRing!: Float32Array;
   private noiseRingHead = 0;
   private noiseRingCount = 0;
-  private binScratch: Float64Array;
   private rawFramesSinceNoiseReset = 0;
   private framesSinceLastNoiseUpdate = 0;
+  private invSigmas!: Float64Array;
 
-  private prevInvSigmas: Float64Array;
-  private nextInvSigmas: Float64Array;
-  private curInvSigmas: Float64Array;
-  private interpStartFrame = 0;
-  private interpEndFrame = 0;
-
-  private wRe: Float64Array;
-  private wIm: Float64Array;
-
-  // Initial warm-up complex bin buffer (freed immediately once warmed up)
+  // Interleaved complex passband warmup buffer (null once warmed up)
   private warmupTargetFrames: number;
-  private isWarmedUp = false;
-  private warmupCap = 0;
   private warmupCount = 0;
-  private warmupRe: Float32Array | null = null;
-  private warmupIm: Float32Array | null = null;
+  private warmupSpec: Float32Array | null = null;
 
   constructor(options: StreamingSpectralWhitenerOptions = {}) {
-    this.sampleRate = Math.max(8000, Number.isFinite(options.sampleRate) ? Number(options.sampleRate) : consts.DEFAULT_SAMPLE_RATE_HZ);
-    const requestedWindowMs = clamp(
-      Number.isFinite(options.windowDurationMs) ? Number(options.windowDurationMs) : consts.DEFAULT_STAGE1_WINDOW_DURATION_MS,
-      1.5,
-      8.0,
-    );
+    this.sampleRate = optClamp(options.sampleRate, consts.DEFAULT_SAMPLE_RATE_HZ, 8000, Infinity);
+    const reqWinMs = optClamp(options.windowDurationMs, consts.DEFAULT_STAGE1_WINDOW_DURATION_MS, 1.5, 8.0);
+    const winSamples = clamp(Math.round((this.sampleRate * reqWinMs) / consts.MS_PER_SEC), 16, 2048);
 
-    this.winSamples = clamp(Math.round((this.sampleRate * requestedWindowMs) / consts.MS_PER_SEC), 16, 2048);
-    let fftSize = 64;
-    while (fftSize < this.winSamples && fftSize < 2048) fftSize <<= 1;
-    this.fftSize = fftSize;
-    this.windowDurationMs = roundTo((this.winSamples / this.sampleRate) * consts.MS_PER_SEC, 3);
-    this.winOffset = Math.floor((this.fftSize - this.winSamples) / 2);
+    this.fftSize = clamp(1 << Math.ceil(Math.log2(winSamples)), 64, 2048);
+    this.windowDurationMs = roundTo((winSamples / this.sampleRate) * consts.MS_PER_SEC, 3);
+    this.winOffset = (this.fftSize - winSamples) >> 1;
     this.hopSize = clamp(Math.round(this.sampleRate / consts.DEFAULT_STAGE2_FOLD_RATE_HZ), 12, this.fftSize >> 1);
     this.frameRateHz = this.sampleRate / this.hopSize;
 
-    this.hann = Float64Array.from(
-      { length: this.winSamples },
-      (_, i) => 0.5 * (1 - Math.cos((2 * Math.PI * i) / Math.max(1, this.winSamples - 1))),
-    );
+    this.hann = generate(hann, winSamples);
     this.fft = new FFT(this.fftSize);
     this.winSlice = new Float64Array(this.fftSize);
     this.specOut = new Float64Array(this.fftSize * 2);
-
     this.pcmBuf = new Float64Array(Math.max(this.fftSize * 4, consts.STREAM_PCM_INTERNAL_SLICE_SAMPLES + this.fftSize));
 
-    this.retentionFrames = Math.max(1024, Math.round(consts.STREAM_ENVELOPE_RETENTION_SEC * this.frameRateHz));
+    this.retentionFrames = Math.max(512, Math.round(consts.STREAM_ENVELOPE_RETENTION_SEC * this.frameRateHz));
     this.compactStepFrames = Math.max(256, Math.round(consts.STREAM_ENVELOPE_COMPACT_STEP_SEC * this.frameRateHz));
     this.envBuf = new Float64Array(this.retentionFrames + this.compactStepFrames);
-    this.retentionFrames2D = Math.max(512, Math.round(consts.STREAM_2D_RING_RETENTION_SEC * this.frameRateHz));
-    this.compactStepFrames2D = Math.max(256, Math.round(consts.STREAM_2D_RING_COMPACT_STEP_SEC * this.frameRateHz));
 
     this.noiseRingCapacity = Math.max(
       64,
       Math.round((consts.STAGE1_LOCAL_NOISE_BLOCK_SEC * this.frameRateHz) / consts.STREAM_NOISE_SUBSAMPLE_STRIDE),
     );
     this.noiseUpdateIntervalFrames = Math.max(64, Math.round(consts.STREAM_NOISE_UPDATE_INTERVAL_SEC * this.frameRateHz));
-    this.invSigmaSmoothFrames = Math.max(32, Math.round(0.25 * this.frameRateHz));
-    this.binScratch = new Float64Array(this.noiseRingCapacity);
+    this.warmupTargetFrames = this.toWarmupFrames(options.warmupSec);
 
-    const reqWarmupSec = Number.isFinite(options.warmupSec) ? Number(options.warmupSec) : consts.STAGE1_LOCAL_NOISE_BLOCK_SEC;
-    this.warmupTargetFrames = clamp(
-      Math.round(reqWarmupSec * this.frameRateHz),
-      64,
-      Math.round(consts.STAGE1_LOCAL_NOISE_BLOCK_SEC * this.frameRateHz),
-    );
+    Object.assign(this, this.resolvePassbandAndGamma(options));
+    this.initPassband();
+  }
 
-    const resolved = this.resolvePassbandAndGamma(options);
-    this.fMinHz = resolved.fMinHz;
-    this.fMaxHz = resolved.fMaxHz;
-    this.whiteningGamma = resolved.whiteningGamma;
-    this.gammaSq = this.whiteningGamma * this.whiteningGamma;
-    this.minBin = resolved.minBin;
-    this.maxBin = resolved.maxBin;
-    this.activePassbandBins = resolved.activePassbandBins;
+  private get activePassbandBins(): number {
+    return this.maxBin - this.minBin + 1;
+  }
 
-    this.noiseRing = new Float32Array(this.noiseRingCapacity * this.activePassbandBins);
-    this.prevInvSigmas = new Float64Array(this.activePassbandBins);
-    this.nextInvSigmas = new Float64Array(this.activePassbandBins);
-    this.curInvSigmas = new Float64Array(this.activePassbandBins);
-    this.wRe = new Float64Array(this.activePassbandBins);
-    this.wIm = new Float64Array(this.activePassbandBins);
-    this.ring2D = new Float32Array((this.retentionFrames2D + this.compactStepFrames2D) * this.activePassbandBins);
-    this.frameSnrScratch = new Float32Array(this.activePassbandBins);
-
-    this.allocateWarmupBuffers(this.warmupTargetFrames);
+  private toWarmupFrames(sec?: number): number {
+    const raw = Number.isFinite(sec) ? Number(sec) : consts.STAGE1_LOCAL_NOISE_BLOCK_SEC;
+    return clamp(Math.round(raw * this.frameRateHz), 64, Math.round(consts.STAGE1_LOCAL_NOISE_BLOCK_SEC * this.frameRateHz));
   }
 
   private resolvePassbandAndGamma(options: Partial<SoftSpectralWhiteningOptions>) {
     const nyquist = this.sampleRate * 0.5;
     const maxFMax = nyquist * 0.96;
-    const fMinHz = clamp(
-      Number.isFinite(options.fMinHz) ? Number(options.fMinHz) : (this.fMinHz ?? consts.DEFAULT_STAGE1_FMIN_HZ),
+    const fMinHz = optClamp(
+      options.fMinHz,
+      this.fMinHz ?? consts.DEFAULT_STAGE1_FMIN_HZ,
       200,
       Math.max(200, Math.min(nyquist * 0.85, maxFMax - 500)),
     );
-    const fMaxHz = clamp(
-      Number.isFinite(options.fMaxHz) ? Number(options.fMaxHz) : (this.fMaxHz ?? consts.DEFAULT_STAGE1_FMAX_HZ),
-      Math.min(maxFMax, fMinHz + 500),
-      maxFMax,
-    );
-    const whiteningGamma = clamp(
-      Number.isFinite(options.whiteningGamma) ? Number(options.whiteningGamma) : (this.whiteningGamma ?? consts.DEFAULT_WHITENING_GAMMA),
-      0.5,
-      6.0,
-    );
+    const fMaxHz = optClamp(options.fMaxHz, this.fMaxHz ?? consts.DEFAULT_STAGE1_FMAX_HZ, Math.min(maxFMax, fMinHz + 500), maxFMax);
+    const whiteningGamma = optClamp(options.whiteningGamma, this.whiteningGamma ?? consts.DEFAULT_WHITENING_GAMMA, 0.5, 6.0);
     const minBin = Math.max(1, Math.floor((fMinHz * this.fftSize) / this.sampleRate));
-    const maxBin = Math.min((this.fftSize >> 1) - 1, Math.ceil((fMaxHz * this.fftSize) / this.sampleRate));
-    const activePassbandBins = Math.max(1, maxBin - minBin + 1);
-    return { fMinHz, fMaxHz, whiteningGamma, minBin, maxBin, activePassbandBins };
+    const maxBin = Math.max(minBin, Math.min((this.fftSize >> 1) - 1, Math.ceil((fMaxHz * this.fftSize) / this.sampleRate)));
+    return { fMinHz, fMaxHz, whiteningGamma, minBin, maxBin };
   }
 
-  private allocateWarmupBuffers(targetFrames: number): void {
-    const cap = Math.max(64, targetFrames);
-    this.warmupCap = cap;
+  private initPassband(): void {
+    const nBins = this.activePassbandBins;
+    this.noiseRing = new Float32Array(this.noiseRingCapacity * nBins);
+    this.noiseRingHead = 0;
+    this.noiseRingCount = 0;
+    this.rawFramesSinceNoiseReset = 0;
+    this.framesSinceLastNoiseUpdate = 0;
+    this.invSigmas = new Float64Array(nBins);
+    this.ring2D = new Float32Array((this.retentionFrames + this.compactStepFrames) * nBins);
+    this.ring2DLen = 0;
     this.warmupCount = 0;
-    this.warmupRe = new Float32Array(cap * this.activePassbandBins);
-    this.warmupIm = new Float32Array(cap * this.activePassbandBins);
-    this.isWarmedUp = false;
+    this.warmupSpec = new Float32Array(this.warmupTargetFrames * nBins * 2);
   }
 
   public get totalFrames(): number {
@@ -219,6 +155,7 @@ export class StreamingSpectralWhitener {
   }
 
   public getStage1Input(): Stage1WhiteningInput {
+    const numBins = this.activePassbandBins;
     return {
       sampleRate: this.sampleRate,
       durationSec: this.durationSec,
@@ -230,66 +167,31 @@ export class StreamingSpectralWhitener {
       baseFrameIndex: this.baseFrameIndex,
       totalFrames: this.totalFrames,
       passband2D: {
-        data: this.ring2D.subarray(0, this.ring2DLen * this.activePassbandBins),
+        data: this.ring2D.subarray(0, this.ring2DLen * numBins),
         numFrames: this.ring2DLen,
-        numBins: this.activePassbandBins,
+        numBins,
         minBin: this.minBin,
-        baseFrameIndex: this.baseFrameIndex2D,
+        baseFrameIndex: this.totalFrames - this.ring2DLen,
         totalFrames: this.totalFrames,
       },
     };
   }
 
-  /**
-   * Updates passband or whitening regularization seamlessly mid-stream without resetting
-   * `totalFrames` or `baseFrameIndex`.
-   */
+  // Updates passband/gamma mid-stream without resetting totalFrames or baseFrameIndex
   public updateParams(partial: Partial<Pick<SoftSpectralWhiteningOptions, 'fMinHz' | 'fMaxHz' | 'whiteningGamma'>>): boolean {
-    const resolved = this.resolvePassbandAndGamma({
-      fMinHz: partial.fMinHz ?? this.fMinHz,
-      fMaxHz: partial.fMaxHz ?? this.fMaxHz,
-      whiteningGamma: partial.whiteningGamma ?? this.whiteningGamma,
-    });
-    const binsChanged = resolved.minBin !== this.minBin || resolved.maxBin !== this.maxBin;
-    const anyChanged =
-      binsChanged || resolved.fMinHz !== this.fMinHz || resolved.fMaxHz !== this.fMaxHz || resolved.whiteningGamma !== this.whiteningGamma;
-
-    if (!anyChanged) return false;
-
-    this.fMinHz = resolved.fMinHz;
-    this.fMaxHz = resolved.fMaxHz;
-    this.whiteningGamma = resolved.whiteningGamma;
-    this.gammaSq = this.whiteningGamma * this.whiteningGamma;
-
-    if (binsChanged) {
-      // Flush any pending warmup frames under old bins before switching passband
-      if (!this.isWarmedUp && this.warmupCount > 0) {
-        this.finalizeWarmup();
-      }
-      this.minBin = resolved.minBin;
-      this.maxBin = resolved.maxBin;
-      this.activePassbandBins = resolved.activePassbandBins;
-      this.noiseRing = new Float32Array(this.noiseRingCapacity * this.activePassbandBins);
-      this.noiseRingHead = 0;
-      this.noiseRingCount = 0;
-      this.rawFramesSinceNoiseReset = 0;
-      this.framesSinceLastNoiseUpdate = 0;
-      this.prevInvSigmas = new Float64Array(this.activePassbandBins);
-      this.nextInvSigmas = new Float64Array(this.activePassbandBins);
-      this.curInvSigmas = new Float64Array(this.activePassbandBins);
-      this.wRe = new Float64Array(this.activePassbandBins);
-      this.wIm = new Float64Array(this.activePassbandBins);
-      this.ring2D = new Float32Array((this.retentionFrames2D + this.compactStepFrames2D) * this.activePassbandBins);
-      this.frameSnrScratch = new Float32Array(this.activePassbandBins);
-      this.ring2DLen = 0;
-      this.baseFrameIndex2D = this.totalFrames;
-
-      // Brief 0.5 s re-warmup for the newly selected passband bins
-      const reWarmupFrames = Math.min(this.warmupTargetFrames, Math.max(64, Math.round(0.5 * this.frameRateHz)));
-      this.warmupTargetFrames = reWarmupFrames;
-      this.allocateWarmupBuffers(reWarmupFrames);
+    const next = this.resolvePassbandAndGamma(partial);
+    const binsChanged = next.minBin !== this.minBin || next.maxBin !== this.maxBin;
+    if (!binsChanged && next.fMinHz === this.fMinHz && next.fMaxHz === this.fMaxHz && next.whiteningGamma === this.whiteningGamma) {
+      return false;
     }
 
+    if (binsChanged && this.warmupSpec && this.warmupCount > 0) this.finalizeWarmup();
+    Object.assign(this, next);
+
+    if (binsChanged) {
+      this.warmupTargetFrames = Math.min(this.warmupTargetFrames, Math.max(64, Math.round(0.5 * this.frameRateHz)));
+      this.initPassband();
+    }
     return true;
   }
 
@@ -298,53 +200,30 @@ export class StreamingSpectralWhitener {
     this.totalSamplesIngested = 0;
     this.envLen = 0;
     this.baseFrameIndex = 0;
-    this.ring2DLen = 0;
-    this.baseFrameIndex2D = 0;
-    this.noiseRingHead = 0;
-    this.noiseRingCount = 0;
-    this.rawFramesSinceNoiseReset = 0;
-    this.framesSinceLastNoiseUpdate = 0;
-    this.interpStartFrame = 0;
-    this.interpEndFrame = 0;
-    this.prevInvSigmas.fill(0);
-    this.nextInvSigmas.fill(0);
-    this.curInvSigmas.fill(0);
-
-    if (warmupSec !== undefined && Number.isFinite(warmupSec)) {
-      this.warmupTargetFrames = clamp(
-        Math.round(warmupSec * this.frameRateHz),
-        64,
-        Math.round(consts.STAGE1_LOCAL_NOISE_BLOCK_SEC * this.frameRateHz),
-      );
-    }
-    this.allocateWarmupBuffers(this.warmupTargetFrames);
+    if (Number.isFinite(warmupSec)) this.warmupTargetFrames = this.toWarmupFrames(warmupSec);
+    this.initPassband();
   }
 
-  /**
-   * Ingests a chunk of raw PCM samples and returns the number of new whitened 2,000 Hz frames emitted.
-   */
+  // Ingests raw PCM samples and returns the count of newly emitted 2 kHz frames
   public push(pcmSamples: ArrayLike<number>): number {
     const chunkLen = pcmSamples.length;
     if (chunkLen === 0) return 0;
 
     this.totalSamplesIngested += chunkLen;
-
     const needed = this.pcmLen + chunkLen;
     if (needed > this.pcmBuf.length) {
       const nextBuf = new Float64Array(Math.max(needed, this.pcmBuf.length * 2));
-      nextBuf.set(this.pcmBuf.subarray(0, this.pcmLen), 0);
+      nextBuf.set(this.pcmBuf.subarray(0, this.pcmLen));
       this.pcmBuf = nextBuf;
     }
-    for (let i = 0; i < chunkLen; i++) {
-      this.pcmBuf[this.pcmLen + i] = pcmSamples[i];
-    }
+    this.pcmBuf.set(pcmSamples, this.pcmLen);
     this.pcmLen = needed;
 
-    const prevEmitted = this.totalFrames;
+    const prev = this.totalFrames;
+    const winSamples = this.hann.length;
     let readPos = 0;
-
     while (readPos + this.fftSize <= this.pcmLen) {
-      for (let i = 0; i < this.winSamples; i++) {
+      for (let i = 0; i < winSamples; i++) {
         this.winSlice[this.winOffset + i] = this.pcmBuf[readPos + this.winOffset + i] * this.hann[i];
       }
       this.fft.realTransform(this.specOut, this.winSlice);
@@ -353,259 +232,131 @@ export class StreamingSpectralWhitener {
     }
 
     if (readPos > 0) {
-      const rem = this.pcmLen - readPos;
-      if (rem > 0) {
-        this.pcmBuf.copyWithin(0, readPos, this.pcmLen);
-      }
-      this.pcmLen = rem;
+      this.pcmLen -= readPos;
+      if (this.pcmLen > 0) this.pcmBuf.copyWithin(0, readPos, readPos + this.pcmLen);
     }
-
-    return this.totalFrames - prevEmitted;
+    return this.totalFrames - prev;
   }
 
-  /**
-   * Forces emission of any frames buffered in the initial warm-up window (used at end of finite clips).
-   */
+  // Emits any frames still buffered in warmup (used at end of finite clips)
   public flush(): number {
-    const prevEmitted = this.totalFrames;
-    if (!this.isWarmedUp && this.warmupCount > 0) {
-      this.finalizeWarmup();
-    }
-    return this.totalFrames - prevEmitted;
+    const prev = this.totalFrames;
+    if (this.warmupSpec && this.warmupCount > 0) this.finalizeWarmup();
+    return this.totalFrames - prev;
   }
 
   private processStftFrame(): void {
     const nBins = this.activePassbandBins;
-    const minBin = this.minBin;
     const spec = this.specOut;
 
-    const shouldRecordNoise = !this.isWarmedUp
-      ? this.warmupCount < this.noiseRingCapacity || this.rawFramesSinceNoiseReset % consts.STREAM_NOISE_SUBSAMPLE_STRIDE === 0
-      : this.rawFramesSinceNoiseReset % consts.STREAM_NOISE_SUBSAMPLE_STRIDE === 0;
-    this.rawFramesSinceNoiseReset++;
-
-    if (shouldRecordNoise) {
-      const ringBase = this.noiseRingHead * nBins;
+    // Record subsampled magnitudes into bin-major ring (all early frames during warmup for short clips)
+    const recordNoise =
+      this.rawFramesSinceNoiseReset++ % consts.STREAM_NOISE_SUBSAMPLE_STRIDE === 0 ||
+      (this.warmupSpec !== null && this.warmupCount < this.noiseRingCapacity);
+    if (recordNoise) {
+      const cap = this.noiseRingCapacity;
       for (let b = 0; b < nBins; b++) {
-        const k = minBin + b;
-        const re = spec[k * 2];
-        const im = spec[k * 2 + 1];
-        this.noiseRing[ringBase + b] = Math.sqrt(re * re + im * im);
+        const k = (this.minBin + b) * 2;
+        this.noiseRing[b * cap + this.noiseRingHead] = Math.hypot(spec[k], spec[k + 1]);
       }
-      this.noiseRingHead = (this.noiseRingHead + 1) % this.noiseRingCapacity;
-      if (this.noiseRingCount < this.noiseRingCapacity) {
-        this.noiseRingCount++;
-      }
+      this.noiseRingHead = (this.noiseRingHead + 1) % cap;
+      if (this.noiseRingCount < cap) this.noiseRingCount++;
     }
 
-    if (!this.isWarmedUp) {
-      if (this.warmupCount >= this.warmupCap) {
-        const nextCap = Math.max(this.warmupCap * 2, this.warmupTargetFrames);
-        const nextRe = new Float32Array(nextCap * nBins);
-        const nextIm = new Float32Array(nextCap * nBins);
-        if (this.warmupRe && this.warmupIm) {
-          nextRe.set(this.warmupRe.subarray(0, this.warmupCount * nBins));
-          nextIm.set(this.warmupIm.subarray(0, this.warmupCount * nBins));
-        }
-        this.warmupRe = nextRe;
-        this.warmupIm = nextIm;
-        this.warmupCap = nextCap;
-      }
-      const base = this.warmupCount * nBins;
-      const wReBuf = this.warmupRe!;
-      const wImBuf = this.warmupIm!;
-      for (let b = 0; b < nBins; b++) {
-        const k = minBin + b;
-        wReBuf[base + b] = spec[k * 2];
-        wImBuf[base + b] = spec[k * 2 + 1];
-      }
-      this.warmupCount++;
-
-      if (this.warmupCount >= this.warmupTargetFrames) {
-        this.finalizeWarmup();
-      }
+    // Hold initial frames briefly so frame 0 starts with an exact Rayleigh noise floor
+    if (this.warmupSpec) {
+      this.warmupSpec.set(spec.subarray(this.minBin * 2, (this.maxBin + 1) * 2), this.warmupCount * nBins * 2);
+      if (++this.warmupCount >= this.warmupTargetFrames) this.finalizeWarmup();
       return;
     }
 
-    this.framesSinceLastNoiseUpdate++;
-    if (this.framesSinceLastNoiseUpdate >= this.noiseUpdateIntervalFrames) {
+    if (++this.framesSinceLastNoiseUpdate >= this.noiseUpdateIntervalFrames) {
       this.framesSinceLastNoiseUpdate = 0;
-      const freshInvSigmas = this.computeRayleighInvSigmas();
-      this.prevInvSigmas.set(this.curInvSigmas);
-      this.nextInvSigmas.set(freshInvSigmas);
-      this.interpStartFrame = this.totalFrames;
-      this.interpEndFrame = this.totalFrames + this.invSigmaSmoothFrames;
+      this.updateRayleighInvSigmas();
     }
-
-    this.refreshInterpolatedInvSigmas(this.totalFrames);
-    const envVal = this.scorePassbandFromSpec(spec, this.curInvSigmas);
-    this.appendEnvelopeFrame(envVal);
+    this.scoreAndAppend(spec, this.minBin * 2);
   }
 
   private finalizeWarmup(): void {
-    const nBins = this.activePassbandBins;
-    const invSigmas = this.computeRayleighInvSigmas();
-    this.prevInvSigmas.set(invSigmas);
-    this.nextInvSigmas.set(invSigmas);
-    this.curInvSigmas.set(invSigmas);
-    this.interpStartFrame = this.totalFrames;
-    this.interpEndFrame = this.totalFrames;
+    this.updateRayleighInvSigmas();
     this.framesSinceLastNoiseUpdate = 0;
 
-    const wReBuf = this.warmupRe;
-    const wImBuf = this.warmupIm;
-    if (wReBuf && wImBuf) {
-      for (let f = 0; f < this.warmupCount; f++) {
-        const base = f * nBins;
-        const envVal = this.scorePassbandFromBuffers(wReBuf, wImBuf, base, invSigmas);
-        this.appendEnvelopeFrame(envVal);
-      }
-    }
-
-    this.warmupRe = null;
-    this.warmupIm = null;
+    const warmup = this.warmupSpec;
+    const count = this.warmupCount;
+    this.warmupSpec = null;
     this.warmupCount = 0;
-    this.warmupCap = 0;
-    this.isWarmedUp = true;
+
+    if (warmup) {
+      const stride = this.activePassbandBins * 2;
+      for (let f = 0; f < count; f++) this.scoreAndAppend(warmup, f * stride);
+    }
   }
 
-  private computeRayleighInvSigmas(): Float64Array {
+  private updateRayleighInvSigmas(): void {
     const nBins = this.activePassbandBins;
     const len = this.noiseRingCount;
+    const sigmas = this.invSigmas;
     if (len === 0) {
-      return new Float64Array(nBins).fill(1 / consts.EPS_NOISE_FLOOR);
-    }
-
-    const midIdx = len >> 1;
-    const isOdd = len % 2 === 1;
-    const rawSigmas = new Float64Array(nBins);
-    const slice = this.binScratch.subarray(0, len);
-
-    for (let b = 0; b < nBins; b++) {
-      for (let i = 0; i < len; i++) {
-        slice[i] = this.noiseRing[i * nBins + b];
-      }
-      slice.sort();
-      const magMed = isOdd ? slice[midIdx] : 0.5 * (slice[midIdx - 1] + slice[midIdx]);
-      rawSigmas[b] = magMed / consts.RAYLEIGH_MEDIAN_FACTOR;
-    }
-
-    const refSigma = Float64Array.from(rawSigmas).sort()[Math.floor(consts.STAGE1_REF_SIGMA_QUANTILE * (nBins - 1))] ?? 0;
-    const deadThresh = refSigma * consts.STAGE1_DEAD_BIN_RATIO;
-    const minLiveSigma = Math.max(consts.EPS_NOISE_FLOOR, refSigma * consts.STAGE1_MIN_SIGMA_RATIO);
-    const hasLiveBin = refSigma <= 1e-6 || rawSigmas.some((raw) => raw >= deadThresh);
-
-    return Float64Array.from(rawSigmas, (raw) => (hasLiveBin && refSigma > 1e-6 && raw < deadThresh ? 0 : 1 / Math.max(minLiveSigma, raw)));
-  }
-
-  private refreshInterpolatedInvSigmas(frameIdx: number): void {
-    const span = this.interpEndFrame - this.interpStartFrame;
-    if (span <= 0 || frameIdx >= this.interpEndFrame) {
-      this.curInvSigmas.set(this.nextInvSigmas);
+      sigmas.fill(1 / consts.EPS_NOISE_FLOOR);
       return;
     }
-    const alpha = clamp((frameIdx - this.interpStartFrame) / span, 0, 1);
-    const oneMinusAlpha = 1 - alpha;
-    const nBins = this.activePassbandBins;
+
+    const cap = this.noiseRingCapacity;
     for (let b = 0; b < nBins; b++) {
-      this.curInvSigmas[b] = this.prevInvSigmas[b] * oneMinusAlpha + this.nextInvSigmas[b] * alpha;
+      sigmas[b] = (median(this.noiseRing.subarray(b * cap, b * cap + len)) ?? 0) / consts.RAYLEIGH_MEDIAN_FACTOR;
+    }
+
+    const refSigma = quantile(sigmas, consts.STAGE1_REF_SIGMA_QUANTILE) ?? 0;
+    const deadThresh = refSigma > 1e-6 ? refSigma * consts.STAGE1_DEAD_BIN_RATIO : 0;
+    const minLiveSigma = Math.max(consts.EPS_NOISE_FLOOR, refSigma * consts.STAGE1_MIN_SIGMA_RATIO);
+    for (let b = 0; b < nBins; b++) {
+      sigmas[b] = sigmas[b] < deadThresh ? 0 : 1 / Math.max(minLiveSigma, sigmas[b]);
     }
   }
 
-  private scorePassbandFromSpec(spec: Float64Array, invSigmas: Float64Array): number {
+  private scoreAndAppend(spec: ArrayLike<number>, baseIdx: number): void {
     const nBins = this.activePassbandBins;
-    const minBin = this.minBin;
-    const gammaSq = this.gammaSq;
-    const wRe = this.wRe;
-    const wIm = this.wIm;
-    const snrScratch = this.frameSnrScratch;
+    const cap = this.retentionFrames + this.compactStepFrames;
+    if (this.envLen >= cap) {
+      this.envBuf.copyWithin(0, this.compactStepFrames, this.envLen);
+      this.envLen -= this.compactStepFrames;
+      this.baseFrameIndex += this.compactStepFrames;
+    }
+    if (this.ring2DLen >= cap) {
+      this.ring2D.copyWithin(0, this.compactStepFrames * nBins, this.ring2DLen * nBins);
+      this.ring2DLen -= this.compactStepFrames;
+    }
 
-    let sumWhitenedSnr = 0;
+    const gammaSq = this.whiteningGamma * this.whiteningGamma;
+    const rowOff = this.ring2DLen * nBins;
+    let sumSnr = 0;
+    let prevWRe = 0;
+    let prevWIm = 0;
+    let sumProdRe = 0;
+    let sumProdIm = 0;
+
+    // Single pass: soft-PHAT whitening, direct 2D passband write, and adjacent-bin group-delay coherence
     for (let b = 0; b < nBins; b++) {
-      const k = minBin + b;
-      const invSig = invSigmas[b];
-      const uRe = spec[k * 2] * invSig;
-      const uIm = spec[k * 2 + 1] * invSig;
+      const invSig = this.invSigmas[b];
+      const uRe = spec[baseIdx + b * 2] * invSig;
+      const uIm = spec[baseIdx + b * 2 + 1] * invSig;
       const uSq = uRe * uRe + uIm * uIm;
       const invDenom = 1 / Math.sqrt(uSq + gammaSq);
-      wRe[b] = uRe * invDenom;
-      wIm[b] = uIm * invDenom;
+      const wr = uRe * invDenom;
+      const wi = uIm * invDenom;
+      if (b > 0) {
+        sumProdRe += wr * prevWRe + wi * prevWIm;
+        sumProdIm += wi * prevWRe - wr * prevWIm;
+      }
+      prevWRe = wr;
+      prevWIm = wi;
       const snrBin = Math.log1p(uSq * invDenom);
-      snrScratch[b] = snrBin;
-      sumWhitenedSnr += snrBin;
+      this.ring2D[rowOff + b] = snrBin;
+      sumSnr += snrBin;
     }
 
-    return this.computeCoherenceWeightedEnvelope(sumWhitenedSnr);
-  }
-
-  private scorePassbandFromBuffers(reBuf: Float32Array, imBuf: Float32Array, base: number, invSigmas: Float64Array): number {
-    const nBins = this.activePassbandBins;
-    const gammaSq = this.gammaSq;
-    const wRe = this.wRe;
-    const wIm = this.wIm;
-    const snrScratch = this.frameSnrScratch;
-
-    let sumWhitenedSnr = 0;
-    for (let b = 0; b < nBins; b++) {
-      const invSig = invSigmas[b];
-      const uRe = reBuf[base + b] * invSig;
-      const uIm = imBuf[base + b] * invSig;
-      const uSq = uRe * uRe + uIm * uIm;
-      const invDenom = 1 / Math.sqrt(uSq + gammaSq);
-      wRe[b] = uRe * invDenom;
-      wIm[b] = uIm * invDenom;
-      const snrBin = Math.log1p(uSq * invDenom);
-      snrScratch[b] = snrBin;
-      sumWhitenedSnr += snrBin;
-    }
-
-    return this.computeCoherenceWeightedEnvelope(sumWhitenedSnr);
-  }
-
-  private computeCoherenceWeightedEnvelope(sumWhitenedSnr: number): number {
-    const nBins = this.activePassbandBins;
-    const wRe = this.wRe;
-    const wIm = this.wIm;
-
-    let coherence = 0;
-    if (nBins <= 1) {
-      coherence = Math.min(1.0, Math.sqrt(wRe[0] * wRe[0] + wIm[0] * wIm[0]));
-    } else {
-      let sumProdRe = 0;
-      let sumProdIm = 0;
-      const pairs = nBins - 1;
-      for (let b = 0; b < pairs; b++) {
-        sumProdRe += wRe[b + 1] * wRe[b] + wIm[b + 1] * wIm[b];
-        sumProdIm += wIm[b + 1] * wRe[b] - wRe[b + 1] * wIm[b];
-      }
-      coherence = Math.min(1.0, Math.sqrt(sumProdRe * sumProdRe + sumProdIm * sumProdIm) / pairs);
-    }
-
-    return (sumWhitenedSnr / nBins) * coherence;
-  }
-
-  private appendEnvelopeFrame(val: number): void {
-    if (this.envLen >= this.envBuf.length) {
-      const dropCount = this.envLen - this.retentionFrames;
-      if (dropCount > 0) {
-        this.envBuf.copyWithin(0, dropCount, this.envLen);
-        this.envLen -= dropCount;
-        this.baseFrameIndex += dropCount;
-      }
-    }
-    this.envBuf[this.envLen++] = val;
-
-    const nBins = this.activePassbandBins;
-    const cap2D = this.retentionFrames2D + this.compactStepFrames2D;
-    if (this.ring2DLen >= cap2D) {
-      const drop2D = this.ring2DLen - this.retentionFrames2D;
-      if (drop2D > 0) {
-        this.ring2D.copyWithin(0, drop2D * nBins, this.ring2DLen * nBins);
-        this.ring2DLen -= drop2D;
-        this.baseFrameIndex2D += drop2D;
-      }
-    }
-    this.ring2D.set(this.frameSnrScratch, this.ring2DLen * nBins);
+    const coherence = nBins <= 1 ? Math.min(1, Math.hypot(prevWRe, prevWIm)) : Math.min(1, Math.hypot(sumProdRe, sumProdIm) / (nBins - 1));
+    this.envBuf[this.envLen++] = (sumSnr / nBins) * coherence;
     this.ring2DLen++;
   }
 }

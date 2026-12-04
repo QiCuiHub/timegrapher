@@ -132,8 +132,6 @@ export const DEFAULT_STAGE2_FALLBACK_TICK_PERIOD_MS = DEFAULT_STAGE2_FALLBACK_CY
 // -- Derived from TICK_BURST_WIDTH_MS (16 ms) --
 /** Default half-width (ms) of Tick and Tock integration/centroid corridors (0.625x burst = 10 ms) */
 export const DEFAULT_STAGE2_PEAK_CORRIDOR_MS = 0.625 * TICK_BURST_WIDTH_MS;
-/** Default search half-width (ms) when snapping primary peak around an anchor hint (1x burst = 16 ms) */
-export const DEFAULT_STAGE2_ANCHOR_HINT_RADIUS_MS = TICK_BURST_WIDTH_MS;
 /** Leading-edge lag offset (ms) when slicing Stage 2 matched-filter templates (-0.875x burst = -14 ms) */
 export const STAGE2_TEMPLATE_MIN_LAG_MS = -0.875 * TICK_BURST_WIDTH_MS;
 /** Trailing-edge lag offset (ms) when slicing Stage 2 matched-filter templates (+0.875x burst = +14 ms) */
@@ -235,12 +233,10 @@ export const DEFAULT_STAGE2_SECONDARY_SNR_RATIO = 0.6;
 /** Shared clamp bounds for Stage 2 Two-Peak Picker parameters (consumed by DSP and UI) */
 export const STAGE2_TWO_PEAK_PARAM_BOUNDS = {
   minPeakSnrDb: { min: 0.5, max: 120.0 },
-  minSecondaryPeakSnrDb: { min: 0.5, max: 120.0 },
   minTwoPeakConcentration: { min: 0.05, max: 0.98 },
   maxBeatErrorMs: { min: 0.5, max: 60.0 },
   peakCorridorMs: { min: 2.0, max: 25.0 },
   energyNoiseGateSigma: { min: 0.5, max: 6.0 },
-  anchorHintRadiusMs: { min: 1.0, max: 60.0 },
 } as const;
 /** Default Stage 2 sub-period harmonic comb cancellation enabled state */
 export const DEFAULT_STAGE2_COMB_CANCELLATION_ENABLED = true;
@@ -355,14 +351,10 @@ export const STAGE3_UNFOLDED_SEARCH_RADIUS_MS = 3.0;
 export const STAGE3_LOCKED_MIN_CREST_SIGMA = DETECTION_GATE_SIGMA;
 
 // -- Unified Streaming Pipeline Internals --
-/** Sliding Stage 1 2,000 Hz frameEnvelope retention horizon (sec) keeping long-run memory flat (< 1 MB) */
-export const STREAM_ENVELOPE_RETENTION_SEC = 60;
+/** Sliding Stage 1 1D/2D frame retention horizon (sec; covers max 40-beat block at 18,000 BPH = 8.0 s + drift margin) */
+export const STREAM_ENVELOPE_RETENTION_SEC = 12;
 /** Bulk compaction interval (sec) when advancing Stage 1 baseFrameIndex */
-export const STREAM_ENVELOPE_COMPACT_STEP_SEC = 15;
-/** Sliding Stage 1 2D passband ring retention (sec; covers max 40-beat block at 18,000 BPH = 8.0 s + drift margin) */
-export const STREAM_2D_RING_RETENTION_SEC = 12;
-/** Bulk compaction interval (sec) when advancing Stage 1 baseFrameIndex2D */
-export const STREAM_2D_RING_COMPACT_STEP_SEC = 4;
+export const STREAM_ENVELOPE_COMPACT_STEP_SEC = 4;
 /** Subsampling stride (in 2 kHz STFT frames) for Stage 1 rolling 2.5 s Rayleigh noise estimation */
 export const STREAM_NOISE_SUBSAMPLE_STRIDE = 4;
 /** Update interval (sec) for Stage 1 causal rolling 2.5 s Rayleigh noise floor (50% overlap) */
